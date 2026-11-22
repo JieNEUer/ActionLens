@@ -1,0 +1,427 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --al-font-display: "Fraunces", "Noto Serif SC", Georgia, serif;
+    --al-font-sans: "DM Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    --al-font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    /* Strict 3-step precision radius scale */
+    --al-r-xs: 2px;
+    --al-r-sm: 4px;
+    --al-r-md: 6px;
+
+    /* Light Mode: Cool Architectural White & Precision Hairlines (zero drop shadow) */
+    --al-bg: #fafafb;
+    --al-bg-elevated: #f2f4f7;
+    --al-surface: #ffffff;
+    --al-surface-strong: #ffffff;
+    --al-surface-translucent: rgba(255, 255, 255, 0.88);
+    --al-ink: #111318;
+    --al-ink-muted: #4b5563;
+    --al-ink-subtle: #64748b;
+
+    /* Optical Cobalt primary accent */
+    --al-accent: #1d4ed8;
+    --al-accent-soft: rgba(29, 78, 216, 0.08);
+    --al-accent-ring: rgba(29, 78, 216, 0.24);
+    --al-accent-border: rgba(29, 78, 216, 0.34);
+
+    /* Semantic instrument signals (strictly for 6px dots, text, and 1px thin borders) */
+    --al-emerald: #15803d;
+    --al-emerald-soft: rgba(21, 128, 61, 0.06);
+    --al-emerald-ring: rgba(21, 128, 61, 0.28);
+    --al-amber: #b45309;
+    --al-amber-soft: rgba(180, 83, 9, 0.06);
+    --al-amber-ring: rgba(180, 83, 9, 0.28);
+    --al-rose: #b91c1c;
+    --al-rose-soft: rgba(185, 28, 28, 0.06);
+    --al-rose-ring: rgba(185, 28, 28, 0.28);
+
+    /* Structural 1px hairlines & elevated interactive control surfaces (light) */
+    --al-surface-rail: #f5f7fa;
+    --al-surface-header: #f2f4f7;
+    --al-hairline: #dce1e8;
+    --al-hairline-subtle: #e7ebf0;
+    --al-specular: transparent;
+
+    --al-accent-active-bg: rgba(29, 78, 216, 0.08);
+    --al-accent-active-edge: rgba(29, 78, 216, 0.16);
+    --al-control-muted: #374151;
+    --al-control-subtle: #64748b;
+
+    --al-btn-bg: #ffffff;
+    --al-btn-bg-hover: #f2f4f7;
+    --al-btn-border: #cbd5e1;
+    --al-btn-border-hover: #94a3b8;
+    --al-btn-specular: transparent;
+
+    --al-emerald-btn-bg: rgba(21, 128, 61, 0.06);
+    --al-emerald-btn-hover: rgba(21, 128, 61, 0.13);
+    --al-emerald-btn-border: rgba(21, 128, 61, 0.36);
+    --al-emerald-btn-text: #15803d;
+
+    --al-rose-btn-bg: rgba(185, 28, 28, 0.06);
+    --al-rose-btn-hover: rgba(185, 28, 28, 0.13);
+    --al-rose-btn-border: rgba(185, 28, 28, 0.36);
+    --al-rose-btn-text: #b91c1c;
+
+    /* Calibrated syntax highlighting tokens (light) */
+    --al-code-ink: #111318;
+    --al-code-keyword: #1d4ed8;
+    --al-code-decorator: #b45309;
+    --al-code-type: #0369a1;
+    --al-code-fn: #1e40af;
+    --al-code-param: #b91c1c;
+    --al-code-string: #15803d;
+    --al-code-number: #6d28d9;
+    --al-code-key: #1d4ed8;
+    --al-code-muted: #64748b;
+
+    --al-scrollbar-thumb: rgba(17, 19, 24, 0.16);
+    --al-scrollbar-thumb-hover: rgba(17, 19, 24, 0.32);
+    --al-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+    font-family: var(--al-font-sans);
+    color-scheme: light;
+  }
+
+  .dark {
+    /* Dark Mode: Deep Instrument Slate with WCAG AA+ (>= 6.5:1) muted legibility */
+    --al-bg: #0a0c10;
+    --al-bg-elevated: #141821;
+    --al-surface: #10131a;
+    --al-surface-strong: #151923;
+    --al-surface-translucent: rgba(16, 19, 26, 0.88);
+    --al-ink: #e6eaf2;
+    --al-ink-muted: #94a3b8;
+    --al-ink-subtle: #8293ab;
+
+    /* Optical Cobalt dark accent */
+    --al-accent: #60a5fa;
+    --al-accent-soft: rgba(96, 165, 250, 0.11);
+    --al-accent-ring: rgba(96, 165, 250, 0.32);
+    --al-accent-border: rgba(96, 165, 250, 0.36);
+
+    /* Semantic instrument signals (dark) */
+    --al-emerald: #34d399;
+    --al-emerald-soft: rgba(52, 211, 153, 0.08);
+    --al-emerald-ring: rgba(52, 211, 153, 0.34);
+    --al-amber: #fbbf24;
+    --al-amber-soft: rgba(251, 191, 36, 0.08);
+    --al-amber-ring: rgba(251, 191, 36, 0.34);
+    --al-rose: #f87171;
+    --al-rose-soft: rgba(248, 113, 113, 0.08);
+    --al-rose-ring: rgba(248, 113, 113, 0.34);
+
+    /* Structural 1px hairlines & elevated interactive control surfaces (dark) */
+    --al-surface-rail: #131823;
+    --al-surface-header: #151b27;
+    --al-hairline: #253042;
+    --al-hairline-subtle: #1c2433;
+    --al-specular: rgba(255, 255, 255, 0.09);
+
+    --al-accent-active-bg: rgba(96, 165, 250, 0.17);
+    --al-accent-active-edge: rgba(147, 197, 253, 0.24);
+    --al-control-muted: #c2cee0;
+    --al-control-subtle: #96a7c0;
+
+    --al-btn-bg: #1a2230;
+    --al-btn-bg-hover: #242f42;
+    --al-btn-border: #35445e;
+    --al-btn-border-hover: #52688c;
+    --al-btn-specular: rgba(255, 255, 255, 0.10);
+
+    --al-emerald-btn-bg: rgba(52, 211, 153, 0.14);
+    --al-emerald-btn-hover: rgba(52, 211, 153, 0.23);
+    --al-emerald-btn-border: rgba(52, 211, 153, 0.50);
+    --al-emerald-btn-text: #6ee7b7;
+
+    --al-rose-btn-bg: rgba(248, 113, 113, 0.14);
+    --al-rose-btn-hover: rgba(248, 113, 113, 0.23);
+    --al-rose-btn-border: rgba(248, 113, 113, 0.50);
+    --al-rose-btn-text: #fca5a5;
+
+    /* Calibrated syntax highlighting tokens (dark) */
+    --al-code-ink: #e6eaf2;
+    --al-code-keyword: #60a5fa;
+    --al-code-decorator: #fbbf24;
+    --al-code-type: #38bdf8;
+    --al-code-fn: #93c5fd;
+    --al-code-param: #fda4af;
+    --al-code-string: #6ee7b7;
+    --al-code-number: #c4b5fd;
+    --al-code-key: #7dd3fc;
+    --al-code-muted: #7e8fa8;
+
+    --al-scrollbar-thumb: rgba(230, 234, 242, 0.16);
+    --al-scrollbar-thumb-hover: rgba(230, 234, 242, 0.30);
+    color-scheme: dark;
+  }
+
+  html {
+    background-color: var(--al-bg);
+    color: var(--al-ink);
+    transition: background-color 280ms var(--al-ease), color 240ms var(--al-ease);
+  }
+
+  body {
+    background-color: var(--al-bg);
+    color: var(--al-ink);
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: var(--al-accent-soft);
+    color: var(--al-accent);
+  }
+
+  /* Custom precision :focus-visible ring — ban raw browser default focus boxes */
+  :is(a, button, input, select, textarea, [tabindex]):focus {
+    outline: none;
+  }
+
+  :is(a, button, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--al-accent);
+    outline-offset: 2px;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--al-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Sticky top instrument bar — clean 1px bottom hairline */
+.al-nav-bar {
+  background: color-mix(in srgb, var(--al-bg) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--al-hairline);
+  transition: background-color 220ms var(--al-ease), border-color 220ms var(--al-ease);
+}
+
+/* Single-elevation precision instrument panel: 1px hairline border, ZERO drop shadow, 1px dark top specular */
+.al-instrument-panel {
+  background-color: var(--al-surface);
+  border: 1px solid var(--al-hairline);
+  box-shadow: inset 0 1px 0 var(--al-specular);
+  transition:
+    background-color 220ms var(--al-ease),
+    border-color 220ms var(--al-ease);
+}
+
+/* Translucent variant for hero spec panel sitting over the live ASCII-pixel optical lattice */
+.al-instrument-panel-translucent {
+  background-color: var(--al-surface-translucent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--al-hairline);
+  box-shadow: inset 0 1px 0 var(--al-specular);
+  transition:
+    background-color 220ms var(--al-ease),
+    border-color 220ms var(--al-ease);
+}
+
+/* Recessed structural rail / command strip — 1px hairline, subtle surface delta */
+.al-instrument-well {
+  background-color: var(--al-bg-elevated);
+  border: 1px solid var(--al-hairline);
+  transition:
+    background-color 220ms var(--al-ease),
+    border-color 220ms var(--al-ease);
+}
+
+/* Precision elevated secondary & semantic instrument buttons (zero drop shadow, 1px specular top edge in dark) */
+.al-btn-secondary {
+  background-color: var(--al-btn-bg);
+  border: 1px solid var(--al-btn-border);
+  color: var(--al-ink);
+  box-shadow: inset 0 1px 0 var(--al-btn-specular);
+}
+
+.al-btn-secondary:hover:not(:disabled) {
+  background-color: var(--al-btn-bg-hover);
+  border-color: var(--al-btn-border-hover);
+}
+
+.al-btn-emerald {
+  background-color: var(--al-emerald-btn-bg);
+  border: 1px solid var(--al-emerald-btn-border);
+  color: var(--al-emerald-btn-text);
+  box-shadow: inset 0 1px 0 var(--al-btn-specular);
+}
+
+.al-btn-emerald:hover:not(:disabled) {
+  background-color: var(--al-emerald-btn-hover);
+}
+
+.al-btn-rose {
+  background-color: var(--al-rose-btn-bg);
+  border: 1px solid var(--al-rose-btn-border);
+  color: var(--al-rose-btn-text);
+  box-shadow: inset 0 1px 0 var(--al-btn-specular);
+}
+
+.al-btn-rose:hover:not(:disabled) {
+  background-color: var(--al-rose-btn-hover);
+}
+
+/* Emil Kowalski tactile button press: crisp 120ms ease-out scale(0.98) without bounce */
+.al-press {
+  transition:
+    transform 120ms ease-out,
+    background-color 160ms var(--al-ease),
+    border-color 160ms var(--al-ease),
+    color 160ms var(--al-ease),
+    opacity 160ms var(--al-ease);
+}
+
+.al-press:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* Optical calibration corner reticle (+) primitive */
+.al-reticle {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  pointer-events: none;
+  color: var(--al-ink-subtle);
+  opacity: 0.72;
+}
+
+.al-reticle::before,
+.al-reticle::after {
+  content: "";
+  position: absolute;
+  background-color: currentColor;
+}
+
+.al-reticle::before {
+  top: 4px;
+  left: 0;
+  width: 9px;
+  height: 1px;
+}
+
+.al-reticle::after {
+  top: 0;
+  left: 4px;
+  width: 1px;
+  height: 9px;
+}
+
+.al-display {
+  font-family: var(--al-font-display);
+  font-optical-sizing: auto;
+}
+
+.al-headline {
+  font-family: var(--al-font-display);
+  font-optical-sizing: auto;
+  text-wrap: balance;
+  letter-spacing: -0.024em;
+}
+
+.dark .al-headline {
+  letter-spacing: -0.018em;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision thin scrollbars matching light & dark surfaces */
+.al-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--al-scrollbar-thumb) transparent;
+}
+
+.al-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.al-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.al-scroll::-webkit-scrollbar-thumb {
+  background: var(--al-scrollbar-thumb);
+  border-radius: 2px;
+}
+
+.al-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--al-scrollbar-thumb-hover);
+}
+
+/* Crisp directional stage transition (180–220ms cubic-bezier(0.22, 1, 0.36, 1)) */
+@keyframes al-stage-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes al-stage-enter-reverse {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Crisp trace row insertion (opacity + translateY(4px), zero bounce) */
+@keyframes al-trace-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.al-stage-enter {
+  animation: al-stage-enter 200ms var(--al-ease) both;
+}
+
+.al-stage-enter-reverse {
+  animation: al-stage-enter-reverse 200ms var(--al-ease) both;
+}
+
+.al-trace-enter {
+  animation: al-trace-enter 180ms var(--al-ease) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .al-nav-bar,
+  .al-instrument-panel,
+  .al-instrument-panel-translucent,
+  .al-instrument-well,
+  .al-press {
+    transition: none !important;
+  }
+  .al-press:active:not(:disabled) {
+    transform: none !important;
+  }
+  .al-stage-enter,
+  .al-stage-enter-reverse,
+  .al-trace-enter {
+    animation: none !important;
+  }
+}

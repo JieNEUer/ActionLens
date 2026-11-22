@@ -1,0 +1,6 @@
+{
+  "name": "ActionLens — AI Agent Tool Governance",
+  "description": "Low-intrusion Python tool-governance and trajectory evidence layer for production AI agents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

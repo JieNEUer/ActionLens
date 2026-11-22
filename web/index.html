@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function () {
+        var h = new Date().getHours();
+        var isDark = h < 6 || h >= 18;
+        var root = document.documentElement;
+        root.classList.toggle('dark', isDark);
+        root.dataset.theme = isDark ? 'dark' : 'light';
+      })();
+    </script>
+    <title>ActionLens — AI Agent 工具边界治理与证据层</title>
+    <meta
+      name="description"
+      content="ActionLens 是一个低侵入的 Python 工具治理与轨迹采集层，通过单装饰器与零框架锁定，为生产级 AI Agent 提供有界输出、幂等保护、持久人工审批与 SHA-256 证据链。"
+    />
+    <meta property="og:title" content="ActionLens — AI Agent 工具边界治理与证据层" />
+    <meta
+      property="og:description"
+      content="低侵入 Python 工具治理与轨迹证据平面：有界上下文、幂等防护、持久审批与 UNCERTAIN 对账恢复。"
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
