@@ -6,7 +6,8 @@ server are required. The interactive examples run entirely in the browser.
 
 ## Local development and checks
 
-Use Node.js **24 LTS** and npm. Run these commands from `web/`:
+Use Node.js **24 LTS** and **npm 11.6.2** (also pinned in CI). If necessary,
+select it with `npm install --global npm@11.6.2`. Run these commands from `web/`:
 
 ```sh
 npm ci
@@ -25,6 +26,10 @@ npm run preview
 `lint` checks TypeScript types. `test` runs all existing `src/**/*.test.ts` tests
 using Node's test runner through `tsx`. Commit both `package.json` and
 `package-lock.json` when changing dependencies; CI installs with `npm ci`.
+The lockfile includes the optional WASM bindings and their peer dependencies;
+do not prune them based on the current operating system. When repairing a
+lockfile, check it in a fresh Linux directory as well as on Windows. A dry run
+with a different `--os` flag does not exercise the full Linux installation.
 Vite, its plugins, Tailwind CSS, and the test tooling are development dependencies
 and must be installed during the build (do not use `npm ci --omit=dev`).
 
