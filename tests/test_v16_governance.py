@@ -320,23 +320,30 @@ def test_mcp_pin_drift_and_revoke(tmp_path):
         assert refreshed().status == "DENIED"
 
 
-def test_delivery_isolation_renewal_and_callback(tmp_path):
+def test_delivery_isolation_renewal_and_callback(tmp_path, monkeypatch):
+    # Advance SQLite time independently of how quickly CI schedules the workers.
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr("actionlens.repositories.sqlite._now", lambda: now)
+    lease = timedelta(milliseconds=150)
     start = threading.Event()
     finish = threading.Event()
+    reminded = threading.Event()
     observed = []
 
     class Slow:
         def emit(self, event):
             start.set()
-            finish.wait(3)
+            finish.wait()
 
     class Notify:
         def notify(self, kind, event, *, delivery_id):
             observed.append(kind)
+            if kind == "APPROVAL_REMINDER":
+                reminded.set()
 
     lanes = {
         al.DeliveryLanePolicy(
-            "slow", claim_lease_sec=0.15, ordering_key="session_id"
+            "slow", claim_lease_sec=lease.total_seconds(), ordering_key="session_id"
         ): Slow(),
         al.DeliveryLanePolicy("fast", ordering_key="session_id"): al.OperationsSink(
             Notify()
@@ -348,12 +355,28 @@ def test_delivery_isolation_renewal_and_callback(tmp_path):
         def transfer():
             return "ok"
 
-        ticket = transfer(idempotency_key="once").result["ticket_id"]
-        assert start.wait(2)
         try:
+            ticket = transfer(idempotency_key="once").result["ticket_id"]
+            assert start.wait(5)
+            now += lease / 2
             assert remind(lens, ticket)
-            time.sleep(0.38)
+            assert reminded.wait(5)
             assert observed == ["APPROVAL_REQUESTED", "APPROVAL_REMINDER"]
+
+            # Cross two lease deadlines, waiting for each extension to be
+            # persisted before advancing the clock again.
+            for _ in range(3):
+                deadline = time.monotonic() + 5
+                while not any(
+                    row.destination_id == "slow"
+                    and row.event.event_type == "approval.pending"
+                    and row.claim_expires_at == now + lease
+                    for row in lens.repository.list_outbox(state="pending")
+                ):
+                    if time.monotonic() >= deadline:
+                        pytest.fail("slow delivery lease was not renewed")
+                    time.sleep(0.01)
+                now += lease / 2
             assert not lens.repository.claim_outbox(
                 destination_id="slow", worker_id="competing", limit=1
             )
