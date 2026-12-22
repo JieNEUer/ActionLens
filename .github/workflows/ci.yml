@@ -185,15 +185,20 @@ jobs:
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
-          - 55432:5432
+          - "127.0.0.1::5432"
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
-      ACTIONLENS_POSTGRES_DSN: postgresql://postgres@127.0.0.1:55432/postgres
     steps:
+      - name: Configure the isolated PostgreSQL service
+        env:
+          PG_SERVICE_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          : "${PG_SERVICE_PORT:?Missing PostgreSQL service port}"
+          echo "ACTIONLENS_CI_POSTGRES_PORT=$PG_SERVICE_PORT" >> "$GITHUB_ENV"
+          echo "ACTIONLENS_POSTGRES_DSN=postgresql://postgres@127.0.0.1:$PG_SERVICE_PORT/postgres" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:

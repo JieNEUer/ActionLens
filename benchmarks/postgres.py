@@ -18,19 +18,22 @@ def _isolated_dsn() -> str:
     dsn = os.environ.get("ACTIONLENS_POSTGRES_DSN")
     if not dsn:
         raise SystemExit("ACTIONLENS_POSTGRES_DSN is required")
+    port = "55432"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        port = os.environ.get("ACTIONLENS_CI_POSTGRES_PORT", port)
     try:
         parsed = urlsplit(dsn)
         allowed = (
             parsed.scheme in {"postgres", "postgresql"}
             and parsed.hostname == "127.0.0.1"
-            and parsed.port == 55432
+            and parsed.port == int(port) > 0
             and bool(parsed.path.strip("/"))
         )
     except ValueError:
         allowed = False
     if not allowed:
         raise SystemExit(
-            "refusing to benchmark a non-isolated database; use 127.0.0.1:55432"
+            f"refusing to benchmark a non-isolated database; use 127.0.0.1:{port}"
         )
     return dsn
 
