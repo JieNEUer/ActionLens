@@ -154,6 +154,8 @@ class ArtifactPolicy(BaseModel):
     raw_mode: Literal["store", "redact_then_store", "reference_only", "deny"] = "store"
     encryption: Literal["none", "provider"] = "none"
     max_bytes_per_run: int | None = None
+    max_tracked_runs: int = Field(default=10_000, gt=0)
+    budget_idle_ttl_sec: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     allowed_media_types: list[str] | None = None
     retention_days: int | None = None
     reference_schemes: list[str] = Field(default_factory=lambda: ["https", "s3", "gs", "az"])

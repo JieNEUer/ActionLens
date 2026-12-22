@@ -25,10 +25,16 @@ does not invalidate its confirmed result. Re-evaluating approved parameters does
 not charge the built-in budget a second time.
 
 Use the same stable `name=` on every worker. Explicit keys bind tool,
-project/environment/tenant, arguments and schema. Default validation/output
-options retain existing schema fingerprints; tool identity is checked separately
-so existing records continue to block duplicate effects. Invocation key, owner,
-fence and argument hashes are isolated from the host's context metadata.
+project/environment/tenant, arguments and contract. New ledger rows bind the
+semantic input and effect contract. The separate runtime configuration digest
+is diagnostic only. Existing 1.5.5 digests require an exact legacy match.
+Keep the original configuration available for those outstanding keys.
+
+Each lens runs at most one lazy lease worker. PostgreSQL checks owner and fence
+per row in a batch, and SQLite renews a batch in one transaction. A failed
+renewal cannot turn an unconfirmed mutation into a successful response.
+Timed-out synchronous handlers retain their worker slot until actual completion.
+Saturation returns retryable `WorkerCapacityExceeded` before dispatch.
 
 ## Execution and recovery
 
@@ -70,20 +76,28 @@ continue-as-new identity remain explicit host decisions.
 
 ## Budgets and storage capabilities
 
-Built-in call and artifact budgets protect one local instance. They are not
-durable quotas shared across workers or process restarts. Identity includes
-project/environment/tenant/run. Active call budgets are never silently evicted:
-full accounting capacity denies a new run until the host calls `reset_run()`.
+Local budgets are bounded and preserve active counters. Both call and artifact
+budgets support opt-in idle expiry. Configure an idle period longer than any
+valid pause because expiry restarts the allowance. A PostgreSQL-backed
+`BudgetPolicy` atomically increments run and tool attempts under one
+budget ID, project, environment, tenant and run. It uses the database clock
+and removes up to 32 expired scopes per charge. Rerun the additive migration
+before enabling this store. Storage errors fail preflight.
+
 Use `lens.reset_run(run_id, context=ctx)` to release only one tenant/environment
 scope. The legacy call without a context releases all matching scopes, so call
 it only after all of those runs have finished.
 Artifact quota counts cumulative plaintext payload writes, including repeated
 writes of deduplicated content; it is not a physical disk-usage meter.
 
-Global quotas require atomic reservation in a host-owned trusted policy or
-artifact store. `lens.capabilities()` exposes local budget scope and distinguishes
-the atomic governance repository from legacy ledger/ticket integration. Legacy
-stores lack distributed fencing and atomic ticket/ledger/outbox commits; stale
+Global byte quotas still require a host-owned artifact store.
+`lens.capabilities()` reports local, distributed or mixed call accounting.
+PostgreSQL health checks use only pending rows. Request `outbox_stats()`
+explicitly for historical totals. The optional OTel sink activates the tool span
+in the handler and resolves explicit parents within the event identity scope.
+It expires stale spans on events and flush, and caps retained spans at 10,000
+by default. Supply `provider=` for SDK force-flush when injecting a tracer.
+Legacy stores lack distributed fencing and atomic ticket/ledger/outbox commits; stale
 legacy SQLite executions now remain `UNCERTAIN` rather than being reacquired.
 
 `GovernanceRepository` implementations need only its public methods. ActionLens
@@ -198,11 +212,13 @@ PostgreSQL. Opaque result stringification, actorless cache reuse and ambiguous
 cross-domain export IDs intentionally change as security corrections. Existing
 ledger keys and pending/uncertain effects are retained.
 
-Stream confidentiality uses bounded in-memory whole-stream staging, with input
-and redacted output each bounded by `max_stream_bytes`; peak memory is proportional
-to that limit. Raw store mode may use disk staging, but redaction staging never
-spills plaintext. Hosts needing larger streams should choose an explicit finite
-limit or return a pre-persisted authorized reference.
+For text and bytes, stream redaction retains an incremental decoder, the
+configured inline tail and a window per bounded pattern. Matches up to 16,384
+characters and aggregate overlap up to 65,536 characters can stream. A rule
+requiring whole text is limited to 256 KiB. Oversized intermediate regex
+expansions are rejected. Structured input still costs one record at a time.
+Only the policy-approved output can spill in redacted mode. With provider
+encryption enabled, staging above 64 KiB requires the secure-staging extra.
 
 After `finish()` confirms a commit, outbox claim/sink/ACK failures affect delivery
 only and set the returned `audit_delivery_pending` flag. A finish response lost

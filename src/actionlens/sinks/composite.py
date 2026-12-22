@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +27,15 @@ class CompositeSink:
                 self.error_count += 1
                 if binding.strict:
                     raise
+
+    @contextmanager
+    def activate_call(self, context):
+        with ExitStack() as stack:
+            for binding in self.bindings:
+                activate = getattr(binding.sink, "activate_call", None)
+                if activate is not None:
+                    stack.enter_context(activate(context))
+            yield
 
     def flush(self) -> None:
         self._lifecycle("flush")

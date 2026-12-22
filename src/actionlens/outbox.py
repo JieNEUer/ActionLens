@@ -64,7 +64,9 @@ class OutboxDispatcher:
 
     def health(self) -> dict[str, Any]:
         thread = self._thread
-        stats_method = getattr(self.repository, "outbox_stats", None)
+        stats_method = getattr(self.repository, "outbox_health", None) or getattr(
+            self.repository, "outbox_stats", None
+        )
         stats_error = None
         try:
             stats = stats_method() if stats_method is not None else {}

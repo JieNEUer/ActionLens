@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 
 import actionlens as al
+from actionlens.leases import Lease
 from actionlens.models import ToolSpec, TrajectoryEvent
 from actionlens.outbox import OutboxDispatcher
 from actionlens.sinks import MemorySink
@@ -366,3 +367,78 @@ def test_postgres_claim_query_uses_the_ready_partial_index(
         assert "idx_al_outbox_claim_v11" in plan
     finally:
         repository.close()
+
+def test_postgres_timeout_and_batch_fencing(isolated_postgres_dsn):
+    with _repository(isolated_postgres_dsn, transaction_timeout_ms=42500) as repository:
+        with repository._connection() as conn:
+            timeout = conn.execute("SELECT current_setting('transaction_timeout', true) AS value").fetchone()
+            if conn.info.server_version < 170000:
+                assert timeout["value"] is None
+            else:
+                assert timeout["value"] == "42500ms"
+        leases = []
+        for i in range(3):
+            key = str(i)
+            _, record = repository.begin(
+                key, call_id=key, context=_context(key), spec=ToolSpec(name="mutate"),
+                args_hash="a", tool_schema_hash="s", owner_id=key, lease_seconds=5,
+            )
+            leases.append(Lease(key, key, record.fencing_token, 10 + i))
+        leases[1] = leases[1]._replace(owner_id="other")
+        leases[2] = leases[2]._replace(fencing_token=0)
+        assert repository.heartbeat_many(leases) == {leases[0]}
+        record = repository.get_ledger("0")
+        assert (record.lease_expires_at - record.heartbeat_at).total_seconds() == pytest.approx(10, abs=0.01)
+
+
+def test_postgres_ticket_page_expiry_and_health(isolated_postgres_dsn, tmp_path, monkeypatch):
+    with _repository(isolated_postgres_dsn, max_pool_size=1) as repo:
+        lens = al.ActionLens(storage_dir=tmp_path, sink=MemorySink(), repository=repo)
+        try:
+            @lens.tool(approval_required=True, idempotency="REQUIRED")
+            def submit():
+                raise AssertionError
+
+            ids = [submit(idempotency_key=str(i)).result["ticket_id"] for i in range(4)]
+            with repo._connection() as conn:
+                conn.execute(
+                    "UPDATE actionlens_approval_tickets SET requested_at=now() + "
+                    "idempotency_key::int * interval '1 second'"
+                )
+                conn.execute(
+                    "UPDATE actionlens_approval_tickets SET expires_at=now() WHERE ticket_id=%s",
+                    (ids[0],),
+                )
+                assert conn.execute("SELECT to_regclass('idx_al_gov_ticket') AS idx").fetchone()["idx"]
+            monkeypatch.setattr(repo, "get_ticket", lambda *_: pytest.fail("N+1"))
+            assert [t.ticket_id for t in repo.list_tickets(status="PENDING", limit=1, offset=1)] == [ids[2]]
+            assert [t.ticket_id for t in repo.list_tickets(status="EXPIRED")] == [ids[0]]
+            assert repo.get_ledger("0").status == "EXPIRED"
+            assert repo.outbox_stats()["delivered"] == 4
+            monkeypatch.setattr(repo, "outbox_stats", lambda: pytest.fail("scanned history"))
+            assert lens.outbox_dispatcher.health()["outbox"]["pending"] == 1
+        finally:
+            lens.close()
+
+
+def test_two_replicas_share_atomic_budget_and_idle_expiry(isolated_postgres_dsn):
+    with _repository(isolated_postgres_dsn) as first, _repository(isolated_postgres_dsn) as second:
+        ctx = _context(uuid4().hex)
+        spec = ToolSpec(name="send")
+        policies = [al.BudgetPolicy(store=repo, max_calls_per_run=10,
+                                    max_calls_per_tool_per_run=7, idle_ttl_sec=60)
+                    for repo in (first, second)]
+
+        def attempt(i):
+            return policies[i % 2].decide(spec=spec, context=ctx, args={}).action
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            assert list(pool.map(attempt, range(40))).count("ALLOW") == 7
+        other = ctx.model_copy(update={"tenant_id": "other"})
+        assert policies[1].decide(spec=spec, context=other, args={}).action == "ALLOW"
+        policies[0].reset_run(project=ctx.project, run_id=ctx.run_id, context=other)
+        assert attempt(0) == "DENY"
+        with first._connection() as conn:
+            conn.execute("UPDATE actionlens_call_budgets SET expires_at=now() WHERE run_id=%s", (ctx.run_id,))
+        assert attempt(1) == "ALLOW"
+        policies[1].reset_run(project=ctx.project, run_id=ctx.run_id)

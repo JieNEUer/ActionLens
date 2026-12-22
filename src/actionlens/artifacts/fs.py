@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
@@ -162,6 +163,8 @@ class FileArtifactStore:
         with _STORE_LOCKS_GUARD:
             self._store_lock = _STORE_LOCKS.setdefault(identity, _StoreLock(self.leases_dir / "store.lock"))
         self._usage_by_run: dict[str, int] = {}
+        self._in_flight: dict[str, int] = {}
+        self._idle: OrderedDict[str, float] = OrderedDict()
         self._usage_lock = threading.Lock()
 
     @_store_operation
@@ -201,7 +204,7 @@ class FileArtifactStore:
                         "streaming": False,
                     }
                 )
-            return self._persist_bytes(
+            artifact = self._persist_bytes(
                 stored_payload,
                 media_type=inferred_media_type,
                 suffix=suffix,
@@ -222,6 +225,8 @@ class FileArtifactStore:
                 media_metadata=normalized_media_metadata,
                 provenance=normalized_provenance,
             )
+            self._release_usage(run_id, reserved, committed=True)
+            return artifact
         except Exception:
             self._release_usage(run_id, reserved)
             raise
@@ -329,6 +334,7 @@ class FileArtifactStore:
                 provenance=normalized_provenance,
             )
             self._write_metadata(path, artifact, metadata)
+            self._release_usage(run_id, reserved, committed=True)
             return artifact
         except Exception:
             self._release_usage(run_id, reserved)
@@ -839,7 +845,7 @@ class FileArtifactStore:
         scope = metadata or {}
         if any(key in scope for key in ("project", "environment", "tenant_id")):
             return json.dumps([scope.get("project"), scope.get("environment"), scope.get("tenant_id"), run_id], separators=(",", ":"))
-        return run_id
+        return json.dumps([run_id], separators=(",", ":"))
 
     def reset_run(self, run_id: str, *, metadata: dict[str, Any] | None = None) -> None:
         """Release in-memory byte accounting after the host completes a run.
@@ -854,17 +860,34 @@ class FileArtifactStore:
         run_id = run_id.strip()
         with self._usage_lock:
             if metadata is not None:
-                self._usage_by_run.pop(self._run_id_from_metadata({**metadata, "run_id": run_id}), None)
+                key = self._run_id_from_metadata({**metadata, "run_id": run_id})
+                self._reset_usage(key)
                 return
             for key in list(self._usage_by_run):
-                if key == run_id or (key.startswith("[") and json.loads(key)[-1] == run_id):
-                    self._usage_by_run.pop(key, None)
+                if json.loads(key)[-1] == run_id:
+                    self._reset_usage(key)
+
+    def _reset_usage(self, key: str) -> None:
+        if key in self._in_flight:
+            raise ArtifactPolicyError("cannot reset an active artifact reservation")
+        self._usage_by_run.pop(key, None)
+        self._idle.pop(key, None)
+
+    def _expire_idle(self) -> None:
+        ttl = self.policy.budget_idle_ttl_sec
+        if ttl is None:
+            return
+        cutoff = time.monotonic() - ttl
+        while self._idle and next(iter(self._idle.values())) <= cutoff:
+            key, _ = self._idle.popitem(last=False)
+            self._usage_by_run.pop(key, None)
 
     @property
     def tracked_run_count(self) -> int:
         """Return the number of runs currently retained for quota accounting."""
 
         with self._usage_lock:
+            self._expire_idle()
             return len(self._usage_by_run)
 
     def _reserve_usage(self, run_id: str, size: int) -> None:
@@ -873,6 +896,9 @@ class FileArtifactStore:
         if size == 0 or self.policy.max_bytes_per_run is None:
             return
         with self._usage_lock:
+            self._expire_idle()
+            if run_id not in self._usage_by_run and len(self._usage_by_run) >= self.policy.max_tracked_runs:
+                raise ArtifactPolicyError("active artifact accounting capacity exhausted")
             used = self._usage_by_run.get(run_id, 0)
             if (
                 self.policy.max_bytes_per_run is not None
@@ -880,14 +906,21 @@ class FileArtifactStore:
             ):
                 raise ArtifactPolicyError("artifact byte budget exceeded for run")
             self._usage_by_run[run_id] = used + size
+            self._in_flight[run_id] = self._in_flight.get(run_id, 0) + size
+            self._idle.pop(run_id, None)
 
-    def _release_usage(self, run_id: str, size: int) -> None:
+    def _release_usage(self, run_id: str, size: int, *, committed: bool = False) -> None:
         if size == 0 or self.policy.max_bytes_per_run is None:
             return
         with self._usage_lock:
-            remaining = self._usage_by_run.get(run_id, 0) - size
+            self._in_flight[run_id] -= size
+            if not self._in_flight[run_id]:
+                self._in_flight.pop(run_id)
+            remaining = self._usage_by_run[run_id] - (0 if committed else size)
             if remaining > 0:
                 self._usage_by_run[run_id] = remaining
+                if run_id not in self._in_flight and self.policy.budget_idle_ttl_sec is not None:
+                    self._idle[run_id] = time.monotonic()
             else:
                 self._usage_by_run.pop(run_id, None)
 

@@ -82,7 +82,7 @@ ActionLens 将这些问题变成明确的运行时协议，同时让宿主框架
 
 ## 当前状态
 
-当前仓库提供 v1.5.5 稳定协议，重点是多实例安全治理、有界生产数据路径、基于证据的恢复、可靠审计投递、明确的 artifact 机密性，以及低侵入的持久运行时桥接：
+当前仓库提供 v1.5.6 稳定协议，重点是多实例安全治理、有界生产数据路径、基于证据的恢复、可靠审计投递、明确的 artifact 机密性，以及低侵入的持久运行时桥接：
 
 - 支持同步和异步函数的 `@lens.tool(...)` 装饰器
 - 面向模型可见结果的 `StructuredToolOutput`
@@ -235,7 +235,28 @@ lens.reset_run(run_id)
 直接使用 `FileArtifactStore` 且启用该配额时，必须提供非空的
 `metadata["run_id"]`，并在相同的生命周期边界调用 `store.reset_run(run_id)`。
 
+启用字节配额后，`ArtifactPolicy.max_tracked_runs` 默认上限为 10,000。
+可用 `budget_idle_ttl_sec` 回收空闲的 Artifact 计数，用 `BudgetPolicy.idle_ttl_sec`
+回收调用计数。空闲期满后恢复的任务会重新获得配额，应将 TTL 设得长于最长暂停时间，
+或继续显式调用 `reset_run`。
+
+多副本共享调用配额时，先执行 `actionlens migrate` 补建 PostgreSQL 预算表和审批索引，
+各副本使用相同的预算 ID 和限额。
+
+```python
+budget = al.BudgetPolicy(
+    max_calls_per_run=100, max_calls_per_tool_per_run=20,
+    store=repository, budget_id="ops", idle_ttl_sec=86400,
+)
+lens = al.ActionLens(repository=repository, policies=[budget])
+```
+
+调用计数包含被预算拒绝的尝试。文件存储和 Artifact 字节计数仍限本地实例。
+审批队列可用 `lens.ticket_store.list(status="PENDING", limit=50, offset=0)` 分页。
+
 ## 媒体元数据与 Provenance
+
+
 
 媒体支持坚持 metadata-first 且不增加编解码依赖。`ArtifactRef.media_metadata` 和 `ArtifactRef.provenance` 是可选的增量字段；ActionLens 不导入 FFmpeg、OCR、ASR 或视觉模型 SDK。
 
@@ -337,10 +358,11 @@ def write_note(message: str, timestamp: int) -> dict:
     return {"ok": True}
 ```
 
-输出整形属于幂等冲突检测所使用的工具 schema。除仅影响轨迹的
-`include_raw_in_trajectory` 外，变更 `max_inline_bytes`、`max_inline_items`、
-`streaming_tail_lines` 等 `OutputPolicy` 字段都会改变 `tool_schema_hash`。需要
-复用幂等键的环境必须保持这些策略配置一致。
+新操作沿用账本字段 `tool_schema_hash`，保存工具名称、参数类型与默认值、外部
+Schema、风险等级、审批要求、校验方式、栅栏和幂等语义的契约摘要。调整超时、
+租约时长、内联上限或标签后仍可恢复审批。开始事件分别记录 `contract_hash`
+和 `runtime_config_hash`。1.5.5 的旧记录仍需原签名及原配置才能匹配摘要。
+升级时先排空旧工作进程，再由新版处理新操作。遇到冲突时禁止换新键重发写操作。
 
 只读工具可启用 TTL 缓存。新的 `cache:v2:` 键包含 project、environment、tenant、
 actor、`authorization_fingerprint`、工具 schema、参数和 TTL 时间窗；每次命中仍检查
@@ -704,7 +726,15 @@ ACTIONLENS_POSTGRES_DSN=postgresql://postgres@127.0.0.1:55432/postgres \
 ```
 
 
-## 1.5.5 诊断修复与兼容变化
+## 1.5.6 生产环境变化
+
+内建连接池支持 PostgreSQL 14–18，仅在 17 及以上版本设置 `transaction_timeout`。
+现有数据库需要重新执行增量迁移，补建审批索引和共享调用计数表。健康检查只读
+活跃队列，历史统计仍可用 `outbox_stats()` 获取。每个 Lens 共享一个续约线程。
+同步超时线程池满时，新调用在派发前返回 `WorkerCapacityExceeded`。已经运行的
+Python 线程仍可能在超时后继续执行。
+
+## 自 1.5.5 起的诊断兼容性
 
 事件新增 `identity_version="actionlens.identity.v1"`、environment、tenant、actor、
 framework 和 attempt。导出按 project/environment/tenant/session/run 分组，调用配对
@@ -718,11 +748,12 @@ framework 和 attempt。导出按 project/environment/tenant/session/run 分组�
 provenance 经过治理；导出保留 descriptor_id、scope、confidentiality、媒体和来源
 字段，回读仍由原 store 的权限事实决定。
 
-文本和字节流在 `max_stream_bytes` 限额内合并后执行完整 regex/context 脱敏，支持
-跨 chunk 的敏感串及拆分的 UTF-8 字符。`redact_then_store` 的原始暂存只在内存中，
-不会溢写临时磁盘；原文与脱敏后字节均受限，峰值内存随配置上限增长。结构化记录
-同时进行字段脱敏。二进制脱敏输出 UTF-8 文本并替换非法编码；`raw_mode="store"`
-保留原始 artifact 字节。
+文本和字节流按块解码 UTF-8，有限宽度的正则保留跨块匹配窗口。
+`redact_then_store` 只暂存脱敏后的内容。结构化数据按记录处理，原始和输出
+字节数均受 `max_stream_bytes` 约束。无界正则、锚点、断言、零宽匹配、
+过宽的表达式和自定义脱敏器需要完整文本，超过 256 KiB 时拒绝落盘。
+配置加密提供方时，超过 64 KiB 的生成器输出需要安装 `actionlens[secure-staging]`。
+临时文件使用一次性 AES-GCM 密钥，最终 Artifact 由配置的提供方加密。
 
 MCP `isError` 在成功 schema 校验和截断之前确定失败事实：读错误可重试，已派发写
 错误保守进入 `UNCERTAIN`。远端 `args_hash` 和新增 `execution_args_hash` 绑定实际
@@ -741,5 +772,5 @@ Webhook 先验证签名正文内 event_id 与 header 一致，再调用去重 ho
 使用独立线程池，避免嵌套任务占满同一个池。
 
 发布流程复用同一 commit 的完整 CI，并直接使用已验证 wheel；门禁包括 Python
-3.10–3.13、可选依赖、Windows、MCP、PostgreSQL 17/18 和性能 smoke。安装包 smoke
+3.10–3.13、可选依赖、Windows、MCP、PostgreSQL 14–18 和性能 smoke。安装包 smoke
 覆盖审批、幂等、artifact 与证据导出/授权回读闭环。

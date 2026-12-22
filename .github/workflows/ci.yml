@@ -95,7 +95,7 @@ jobs:
             dependencies: ""
             modules: "langchain_core langgraph"
           - name: observability-latest
-            extras: ".[test,otel,webhook]"
+            extras: ".[test,otel,webhook,secure-staging]"
             dependencies: ""
             modules: "opentelemetry.sdk"
     runs-on: ubuntu-latest
@@ -123,7 +123,7 @@ jobs:
           tests/test_actionlens_v11.py tests/test_streaming_artifacts.py
           tests/test_review_governance.py tests/test_review_evidence.py
           tests/test_eval_evidence_otel.py
-          tests/test_diagnostic_contracts.py
+          tests/test_diagnostic_contracts.py tests/test_production_runtime.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -147,6 +147,7 @@ jobs:
           --junitxml=junit-windows-artifacts.xml
           tests/test_v14_durable_media.py tests/test_streaming_artifacts.py
           tests/test_review_evidence.py tests/test_diagnostic_contracts.py
+          tests/test_production_runtime.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -169,7 +170,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["17", "18"]
+        postgres: ["14", "15", "16", "17", "18"]
     runs-on: ubuntu-latest
     services:
       postgres:

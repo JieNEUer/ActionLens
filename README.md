@@ -81,7 +81,7 @@ ActionLens turns these into explicit runtime protocols while keeping the host fr
 
 ## Status
 
-This repository contains the v1.5.5 stable protocol focused on multi-instance-safe governance, bounded production data paths, evidence-backed recovery, durable audit delivery, explicit artifact confidentiality, and low-intrusion durable-runtime bridges:
+This repository contains the v1.5.6 stable protocol focused on multi-instance-safe governance, bounded production data paths, evidence-backed recovery, durable audit delivery, explicit artifact confidentiality, and low-intrusion durable-runtime bridges:
 
 - `@lens.tool(...)` decorator for sync and async functions
 - `StructuredToolOutput` for model-visible results
@@ -238,7 +238,30 @@ call it for a run that can still resume. Direct `FileArtifactStore` users must
 provide a non-empty `metadata["run_id"]` when this quota is enabled and call
 `store.reset_run(run_id)` at the same lifecycle boundary.
 
+With byte quotas enabled, `ArtifactPolicy.max_tracked_runs` defaults to 10,000.
+Set `budget_idle_ttl_sec` for automatic reclamation of idle artifact counters.
+For calls, set `BudgetPolicy.idle_ttl_sec` to opt into the same lifecycle.
+A run that resumes after the idle interval receives a fresh allowance. Choose a
+TTL longer than the longest legitimate pause or retain explicit resets.
+
+For cross-worker call limits, rerun `actionlens migrate` on PostgreSQL to add the
+budget table and queue indexes. Use the same budget ID and limits on every replica.
+
+```python
+budget = al.BudgetPolicy(
+    max_calls_per_run=100, max_calls_per_tool_per_run=20,
+    store=repository, budget_id="ops", idle_ttl_sec=86400,
+)
+lens = al.ActionLens(repository=repository, policies=[budget])
+```
+
+The shared policy counts attempts, including denied attempts. Artifact byte
+accounting and file storage remain local. Use
+`lens.ticket_store.list(status="PENDING", limit=50, offset=0)` for a queue page.
+
 ## Media Metadata And Provenance
+
+
 
 Media support is metadata-first and dependency-free. `ArtifactRef.media_metadata` and `ArtifactRef.provenance` are optional additive fields; ActionLens does not import FFmpeg, OCR, ASR, or vision-model SDKs.
 
@@ -342,11 +365,14 @@ def write_note(message: str, timestamp: int) -> dict:
     return {"ok": True}
 ```
 
-Output shaping is part of the tool schema used for idempotency conflict
-detection. Apart from the trajectory-only `include_raw_in_trajectory`, changing
-an `OutputPolicy` field such as `max_inline_bytes`, `max_inline_items`, or
-`streaming_tail_lines` changes `tool_schema_hash`. Environments that reuse
-idempotency keys must keep those policy settings aligned.
+New operations store a contract digest in the existing `tool_schema_hash` field.
+It covers tool identity, parameter kinds, types, defaults, external schemas,
+risk, approval, validation, fencing and idempotency semantics. Timeouts, lease
+duration, display limits and tags can change while an approval is pending.
+Start events report `contract_hash` and `runtime_config_hash` separately.
+A 1.5.5 record still requires its original signature and configuration to
+reproduce its legacy digest. Drain old workers before routing new keys to the
+new runtime. Never work around a conflict by reissuing a mutation under a new key.
 
 Read-only tools can opt into a TTL cache. Its `cache:v2:` identity includes
 project, environment, tenant, actor, `authorization_fingerprint`, tool schema,
@@ -724,7 +750,16 @@ ACTIONLENS_POSTGRES_DSN=postgresql://postgres@127.0.0.1:55432/postgres \
 ```
 
 
-## 1.5.5 diagnostic corrections and compatibility
+## 1.5.6 production changes
+
+PostgreSQL 14–18 can use the managed pool. Only servers on 17+ receive
+`transaction_timeout`. Apply the additive migration for the approval indexes
+and shared call counters. Dispatcher health reads the active queue. Request
+`outbox_stats()` for historical counts. Lease renewals use one worker per lens.
+Saturated timeout pools reject new calls with `WorkerCapacityExceeded` before
+dispatch. A timeout cannot stop an already running Python handler.
+
+## Diagnostic compatibility since 1.5.5
 
 Events retain additive `identity_version="actionlens.identity.v1"`, environment,
 tenant, actor, framework and attempt fields. Export grouping and IDs use the full
@@ -742,12 +777,14 @@ retain their original credentials. Artifact previews and provenance are governed
 exports preserve `descriptor_id`, scope, confidentiality and media/provenance
 fields so original store authorization still applies.
 
-Text and byte streams are joined under `max_stream_bytes` before regex/context
-redaction, including UTF-8 sequences split across chunks. `redact_then_store`
-staging stays in memory and never spills plaintext to temporary disk. Both input
-and redacted bytes are bounded; peak memory scales with this configured limit.
-Structured records also undergo field redaction. Binary redaction produces UTF-8
-text, replacing invalid UTF-8; `raw_mode="store"` keeps original artifact bytes.
+Text and byte streams use incremental UTF-8 decoding and bounded regex windows.
+`redact_then_store` stages only redacted bytes. Structured records are processed
+one at a time. Both input and output remain subject to `max_stream_bytes`.
+Unbounded patterns, anchors, assertions, zero-width matches, very wide patterns
+and custom redactors need the entire text. These fail closed above 256 KiB.
+With an encryption provider, install `actionlens[secure-staging]` for generator
+output over 64 KiB. The spool uses an ephemeral AES-GCM key before the configured
+provider encrypts the final artifact. Raw storage preserves original bytes.
 
 MCP `isError` is classified before success-schema validation or truncation. Reads
 fail retryably; dispatched mutations remain `UNCERTAIN` until reconciled. Remote
@@ -772,5 +809,5 @@ handler workers use a separate pool to prevent nested-worker deadlocks.
 
 Publishing reuses the complete CI workflow for the same commit and consumes its
 validated wheel. Required checks include core Python 3.10–3.13, optional dependency
-sets, Windows, MCP, PostgreSQL 17/18 and performance smoke. The installed-wheel
+sets, Windows, MCP, PostgreSQL 14–18 and performance smoke. The installed-wheel
 smoke covers approval, idempotency, artifacts and an evidence export/read round trip.

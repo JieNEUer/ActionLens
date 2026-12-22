@@ -104,7 +104,7 @@ export const SITE_CONTENT: Record<Lang, SiteContent> = {
       themeAria: '切换深色与浅色模式',
     },
     hero: {
-      meta: 'v1.5.5 · Python 3.10+ · Pydantic v2 唯一核心依赖',
+      meta: 'v1.5.6 · Python 3.10+ · Pydantic v2 唯一核心依赖',
       headlineLine1: '为 AI Agent 工具边界',
       headlineLine2: '装上可验证的治理透镜',
       subheadline:
@@ -331,7 +331,7 @@ actionlens gc --older-than 14d --dry-run`,
       index: '工程边界',
       title: '克制范围，诚实面对分布式现实',
       specs: [
-        { value: 'v1.5.5', label: 'Python 3.10+ · MIT' },
+        { value: 'v1.5.6', label: 'Python 3.10+ · MIT' },
         { value: '1', unit: '个', label: '核心依赖 (Pydantic v2)' },
         { value: '2', unit: '种', label: 'SQLite / PostgreSQL 存储' },
         { value: 'SHA-256', label: '逐事件轨迹哈希链' },
@@ -369,7 +369,7 @@ actionlens gc --older-than 14d --dry-run`,
       themeAria: 'Toggle dark and light mode',
     },
     hero: {
-      meta: 'v1.5.5 · Python 3.10+ · Pydantic v2 only',
+      meta: 'v1.5.6 · Python 3.10+ · Pydantic v2 only',
       headlineLine1: 'Deterministic governance',
       headlineLine2: 'at the AI agent tool boundary',
       subheadline:
@@ -596,7 +596,7 @@ actionlens gc --older-than 14d --dry-run`,
       index: 'Boundaries',
       title: 'Explicit scope and distributed-systems honesty',
       specs: [
-        { value: 'v1.5.5', label: 'Python 3.10+ · MIT' },
+        { value: 'v1.5.6', label: 'Python 3.10+ · MIT' },
         { value: '1', unit: 'Dep', label: 'Pydantic v2 core only' },
         { value: '2', unit: 'Stores', label: 'SQLite & PostgreSQL' },
         { value: 'SHA-256', label: 'Chained JSONL evidence' },

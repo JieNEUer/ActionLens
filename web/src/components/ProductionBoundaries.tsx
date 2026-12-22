@@ -75,7 +75,7 @@ export function ProductionBoundaries({
       <footer className="border-t border-[var(--al-hairline)] py-12">
         <div className="mx-auto flex max-w-6xl flex-col gap-6 px-5 sm:flex-row sm:items-center sm:justify-between sm:px-8">
           <p className="font-mono text-xs text-[var(--al-ink-muted)] tabular-nums">
-            ActionLens · v1.5.5
+            ActionLens · v1.5.6
           </p>
 
           <div className="flex flex-wrap items-center gap-6 text-xs text-[var(--al-ink-muted)]">

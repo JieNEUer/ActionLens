@@ -90,7 +90,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="actionlens-benchmark-") as directory:
         root = Path(directory)
         repository = al.SQLiteGovernanceRepository(
-            root / "governance.sqlite3", synchronous="NORMAL"
+            root / "governance.sqlite3"
         )
         lens = al.ActionLens(storage_dir=root, sink=_CountingSink(), repository=repository)
 
@@ -128,7 +128,7 @@ def main() -> int:
             ),
             _measure("sqlite_small_result", lambda index: small(index), args.iterations),
             _measure(
-                "sqlite_normal_idempotency_hit",
+                "sqlite_full_idempotency_hit",
                 lambda index: idempotent(1, idempotency_key="benchmark-hit"),
                 args.iterations,
             ),
@@ -158,6 +158,7 @@ def main() -> int:
             "processor": platform.processor(),
             "cpu_count": os.cpu_count(),
             "actionlens": al.__version__,
+            "sqlite_synchronous": repository.synchronous,
         },
         "peak_traced_bytes": peak,
         "results": results,

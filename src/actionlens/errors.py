@@ -21,6 +21,10 @@ class NoSideEffectError(RuntimeError):
     """
 
 
+class WorkerCapacityExceeded(NoSideEffectError):
+    """All timeout workers are occupied. No handler was submitted."""
+
+
 class RemoteToolExecutionError(RuntimeError):
     """A remote runner reported a terminal failure without a local traceback."""
 
@@ -30,6 +34,9 @@ class RemoteToolExecutionError(RuntimeError):
 
 
 def classify_exception(exc: BaseException) -> ErrorRecord:
+    if isinstance(exc, WorkerCapacityExceeded):
+        return ErrorRecord(taxonomy="WorkerCapacityExceeded", message=str(exc),
+                           type_name=type(exc).__name__, retryable=True)
     if isinstance(exc, NoSideEffectError):
         return ErrorRecord(taxonomy="NoSideEffect", message=str(exc), type_name=type(exc).__name__, retryable=True)
     if isinstance(exc, asyncio.CancelledError):
@@ -88,6 +95,7 @@ def classify_exception(exc: BaseException) -> ErrorRecord:
 
 def recovery_hint(error: ErrorRecord) -> str:
     hints: dict[str, str] = {
+        "WorkerCapacityExceeded": "The handler was not dispatched. Back off before retrying the same operation key.",
         "NoSideEffect": "The trusted handler confirmed no effect was applied. Retry with the same operation key after resolving the failure.",
         "Cancelled": "The host cancelled this read operation. Resume according to the host's retry policy.",
         "Timeout": "Tool execution timed out. Do not immediately retry expensive calls; narrow the input or use an alternative tool.",

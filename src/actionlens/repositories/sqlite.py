@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+from actionlens.leases import Lease
 from actionlens.ledger.memory import LedgerRecord
 from actionlens.models import ApprovalTicket, OutboxRecord, RiskLevel, TrajectoryEvent
 from actionlens.repository import BeginKind, StaleFenceError, approval_expiry_event
@@ -123,15 +124,26 @@ class SQLiteGovernanceRepository:
             return ("uncertain" if record and record.status == "UNCERTAIN" else "hit"), record  # type: ignore[return-value]
 
     def heartbeat(self, key: str, *, owner_id: str, fencing_token: int, lease_seconds: float) -> bool:
+        lease = Lease(key, owner_id, fencing_token, lease_seconds)
+        return lease in self.heartbeat_many([lease])
+
+    def heartbeat_many(self, leases: list[Lease]) -> set[Lease]:
+        if not leases:
+            return set()
+        renewed = set()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now = _now()
-            cursor = conn.execute(
-                """UPDATE actionlens_governance_ledger SET heartbeat_at=?, lease_expires_at=?, updated_at=?
-                   WHERE key=? AND status='EXECUTING' AND owner_id=? AND fencing_token=?""",
-                (_iso(now), _iso(now + timedelta(seconds=lease_seconds)), _iso(now), key, owner_id, fencing_token),
-            )
-            return cursor.rowcount == 1
+            for lease in leases:
+                cursor = conn.execute(
+                    """UPDATE actionlens_governance_ledger SET heartbeat_at=?, lease_expires_at=?, updated_at=?
+                       WHERE key=? AND status='EXECUTING' AND owner_id=? AND fencing_token=?""",
+                    (_iso(now), _iso(now + timedelta(seconds=lease.lease_seconds)),
+                     _iso(now), lease.key, lease.owner_id, lease.fencing_token),
+                )
+                if cursor.rowcount == 1:
+                    renewed.add(lease)
+        return renewed
 
     def create_approval(
         self, key: str, *, ticket: ApprovalTicket, context: Any, spec: Any,
@@ -265,11 +277,29 @@ class SQLiteGovernanceRepository:
             return self.expire_ticket(ticket_id)
         return ticket
 
-    def list_tickets(self, *, status: str | None = None) -> list[ApprovalTicket]:
+    def list_tickets(
+        self, *, status: str | None = None, limit: int | None = None, offset: int = 0,
+    ) -> list[ApprovalTicket]:
+        if (limit is not None and limit <= 0) or offset < 0:
+            raise ValueError("limit must be positive and offset non-negative")
         with self._connect() as conn:
-            ids = [row["ticket_id"] for row in conn.execute("SELECT ticket_id FROM actionlens_approval_tickets ORDER BY requested_at").fetchall()]
-        tickets = [self.get_ticket(ticket_id) for ticket_id in ids]
-        return [ticket for ticket in tickets if ticket is not None and (status is None or ticket.status == status)]
+            conn.execute("BEGIN IMMEDIATE")
+            due = conn.execute(
+                """SELECT * FROM actionlens_approval_tickets
+                   WHERE status IN ('PENDING','APPROVED') AND expires_at<=?""", (_iso(_now()),)
+            ).fetchall()
+            for row in due:
+                ticket = _ticket_from_row(row)
+                record = self._ledger_conn(conn, ticket.idempotency_key)
+                self._expire_ticket_conn(conn, ticket, record)
+            query = "SELECT * FROM actionlens_approval_tickets"
+            params: list[Any] = []
+            if status is not None:
+                query += " WHERE status=?"
+                params.append(status)
+            query += " ORDER BY requested_at,ticket_id LIMIT ? OFFSET ?"
+            rows = conn.execute(query, (*params, limit if limit is not None else -1, offset))
+            return [_ticket_from_row(row) for row in rows]
 
     def expire_ticket(self, ticket_id: str, *, event: TrajectoryEvent | None = None) -> ApprovalTicket | None:
         with self._connect() as conn:
@@ -545,6 +575,11 @@ class SQLiteGovernanceRepository:
               modified_args_json TEXT, requested_at TEXT NOT NULL, approved_at TEXT,
               expires_at TEXT, metadata_json TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_al_gov_ticket ON actionlens_governance_ledger(ticket_id)
+              WHERE ticket_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_al_ticket_queue ON actionlens_approval_tickets(status,requested_at,ticket_id);
+            CREATE INDEX IF NOT EXISTS idx_al_ticket_expiry ON actionlens_approval_tickets(expires_at)
+              WHERE status IN ('PENDING','APPROVED') AND expires_at IS NOT NULL;
             CREATE UNIQUE INDEX IF NOT EXISTS idx_al_ticket_active_key
               ON actionlens_approval_tickets(idempotency_key) WHERE status IN ('PENDING','APPROVED');
             CREATE TABLE IF NOT EXISTS actionlens_outbox (
@@ -576,7 +611,7 @@ class _LedgerView:
 class _TicketView:
     def __init__(self, repository: SQLiteGovernanceRepository): self.repository = repository
     def get(self, ticket_id: str) -> ApprovalTicket | None: return self.repository.get_ticket(ticket_id)
-    def list(self, *, status: str | None = None) -> list[ApprovalTicket]: return self.repository.list_tickets(status=status)
+    def list(self, **kwargs) -> list[ApprovalTicket]: return self.repository.list_tickets(**kwargs)
 
 
 def _context_fields(context: Any, spec: Any) -> tuple[str, str, str | None, str, str, str]:

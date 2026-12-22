@@ -6,17 +6,15 @@ import contextvars
 import copy
 import functools
 import inspect
-import io
 import json
 import os
 import socket
-import tempfile
 import threading
 import time
 import warnings
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -31,10 +29,12 @@ from .context import SessionContext, get_current_context, make_generated_context
 from .errors import (
     NoSideEffectError,
     RemoteToolExecutionError,
+    WorkerCapacityExceeded,
     classify_exception,
     recovery_hint,
 )
 from .identity import IDENTITY_VERSION
+from .leases import Lease, LeaseCoordinator, LeaseHandle
 from .ledger import (
     SQLiteApprovalTicketStore,
     SQLiteLedger,
@@ -67,6 +67,7 @@ from .repository import (
     canonical_operation_hash,
 )
 from .sinks import JsonlSink
+from .streaming import StreamCollector as _StreamCollector
 
 _INVOCATION_METADATA = {
     "actionlens_idempotency_key", "actionlens_args_hash", "actionlens_tool_schema_hash",
@@ -129,6 +130,7 @@ class ActionLens:
             self.ledger = ledger or SQLiteLedger(default_db)
             self.ticket_store = ticket_store or SQLiteApprovalTicketStore(default_db)
             self.outbox_dispatcher = None
+        self._leases = LeaseCoordinator(self.repository)
         self.policy_chain = PolicyChain(policies)
         self.redactor = redactor
         self.approval_resolver = approval_resolver
@@ -144,6 +146,7 @@ class ActionLens:
         self._runtimes: dict[str, ToolRuntime] = {}
         self._artifact_navigation_tools: dict[str, Callable[..., Any]] | None = None
         self._sync_max_workers = sync_max_workers
+        self._sync_slots = threading.BoundedSemaphore(sync_max_workers)
         self._sync_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._bridge_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._executor_lock = threading.Lock()
@@ -202,11 +205,15 @@ class ActionLens:
 
     def capabilities(self) -> dict[str, Any]:
         """Expose the active persistence and resource-accounting guarantees."""
+        scopes = {
+            "distributed" if policy.store is not None else "local_instance"
+            for policy in self.policy_chain.policies if isinstance(policy, BudgetPolicy)
+        }
         return {
             "atomic_governance": self.repository is not None,
             "distributed_lease": self.repository is not None,
             "durable_outbox": self.outbox_dispatcher is not None,
-            "call_budget_scope": "local_instance",
+            "call_budget_scope": "mixed" if len(scopes) > 1 else next(iter(scopes), "local_instance"),
             "artifact_budget_scope": "local_instance",
             "batch_resume_owner": "host",
         }
@@ -575,24 +582,26 @@ class ActionLens:
         def parallel_safe(func):
             spec = func.actionlens_spec
             return spec.risk in {RiskLevel.READ, RiskLevel.EXTERNAL_IO} and spec.concurrency == ConcurrencyPolicy.SAFE
-        while index < len(calls):
-            end = index + 1
-            if parallel_safe(calls[index][0]):
-                while end < len(calls) and parallel_safe(calls[end][0]):
-                    end += 1
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    futures = [pool.submit(contextvars.copy_context().run, func, *args, **kwargs)
-                               for func, args, kwargs in calls[index:end]]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while index < len(calls):
+                end = index + 1
+                if parallel_safe(calls[index][0]):
+                    while end < len(calls) and parallel_safe(calls[end][0]):
+                        end += 1
+                    futures = [
+                        pool.submit(contextvars.copy_context().run, func, *args, **kwargs)
+                        for func, args, kwargs in calls[index:end]
+                    ]
                     segment = [future.result() for future in futures]
-            else:
-                func, args, kwargs = calls[index]
-                segment = [func(*args, **kwargs)]
-            results.extend(segment)
-            index = end
-            if any(item.status in {"PENDING_APPROVAL", "UNCERTAIN"} for item in segment):
-                results.extend(StructuredToolOutput(status="SKIPPED", result_summary="Batch paused before this tool started.",
-                                                    error_taxonomy="BatchPaused") for _ in calls[index:])
-                break
+                else:
+                    func, args, kwargs = calls[index]
+                    segment = [func(*args, **kwargs)]
+                results.extend(segment)
+                index = end
+                if any(item.status in {"PENDING_APPROVAL", "UNCERTAIN"} for item in segment):
+                    results.extend(StructuredToolOutput(status="SKIPPED", result_summary="Batch paused before this tool started.",
+                                                        error_taxonomy="BatchPaused") for _ in calls[index:])
+                    break
         return results
 
     def inspect_artifact(
@@ -802,7 +811,7 @@ class ActionLens:
         )
         runtime = self._runtimes.get(record.tool_name)
         if status == "SUCCEEDED":
-            if runtime is None or runtime._tool_schema_hash() != record.tool_schema_hash:
+            if runtime is None or record.tool_schema_hash not in {runtime.contract_hash(), runtime._legacy_schema_hash()}:
                 raise ValueError("successful reconciliation requires the matching registered tool schema")
             shaped, _ = runtime._shape_delegated_output(context, validated_output)
             if shaped.status != "SUCCESS":
@@ -971,11 +980,25 @@ class ActionLens:
             executor.shutdown(wait=False, cancel_futures=True)
         if self.outbox_dispatcher is not None:
             self.outbox_dispatcher.stop()
+        self._leases.close()
         self.sink.close()
         if self._owns_repository and self.repository is not None:
             close_repository = getattr(self.repository, "close", None)
             if close_repository is not None:
                 close_repository()
+
+    def _submit_sync_timeout(self, func, *args):
+        # An expired Future may still own a real thread. Release admission
+        # only when it actually finishes, including cancellation before start.
+        if not self._sync_slots.acquire(blocking=False):
+            raise WorkerCapacityExceeded("All synchronous timeout workers are busy")
+        try:
+            future = self._executor_for_sync_timeout().submit(contextvars.copy_context().run, func, *args)
+        except BaseException:
+            self._sync_slots.release()
+            raise
+        future.add_done_callback(lambda _: self._sync_slots.release())
+        return future
 
     def _executor_for_sync_timeout(self) -> concurrent.futures.ThreadPoolExecutor:
         with self._executor_lock:
@@ -1048,6 +1071,20 @@ class ToolRuntime:
             and not isinstance(hints.get(name, param.annotation), str)
         }
         self.public_signature = self._build_public_signature()
+        self._input_schema = []
+        for name, parameter in self.public_signature.parameters.items():
+            item: dict[str, Any] = {"name": name, "kind": parameter.kind.name}
+            if parameter.default is not inspect.Parameter.empty:
+                item["default"] = parameter.default
+            adapter = self._validators.get(name)
+            annotation = hints.get(name, parameter.annotation)
+            if annotation is not inspect.Parameter.empty:
+                item["type"] = inspect.formatannotation(annotation)
+            if adapter is not None:
+                # Some Python-only types (e.g. callables) have no JSON Schema.
+                with suppress(TypeError, ValueError, AttributeError):
+                    item["schema"] = adapter.json_schema()
+            self._input_schema.append(item)
         self.original_params = set(self.original_signature.parameters)
         self.var_keyword_param = next(
             (
@@ -1286,6 +1323,10 @@ class ToolRuntime:
             }
         )
 
+    def _activate_call(self, context: ToolCallContext):
+        activate = getattr(self.lens.sink, "activate_call", None)
+        return activate(context) if activate is not None else nullcontext()
+
     def _invoke_sync(self, *args: Any, **kwargs: Any) -> StructuredToolOutput:
         context, bound, early = self._prepare(args, kwargs)
         if early is not None or bound is None:
@@ -1298,31 +1339,34 @@ class ToolRuntime:
             self._record_preflight_result(context, preflight)
             return preflight
         started = datetime.now(timezone.utc)
-        heartbeat = self._start_lease_heartbeat(context)
+        try:
+            heartbeat = self._start_lease_heartbeat(context)
+        except Exception as exc:
+            return self._governance_failure(context, exc, after_execution=False)
         execution_error: Exception | None = None
         result: Any = None
         try:
-            original_args = self._original_args(bound, context)
-            original_kwargs = self._original_kwargs(bound, context)
-            if self.spec.timeout_sec is not None and self.spec.run_sync_in_thread:
-                future = self.lens._executor_for_sync_timeout().submit(
-                    contextvars.copy_context().run,
-                    self._call_sync_and_collect_stream,
-                    context,
-                    original_args,
-                    original_kwargs,
-                )
-                try:
-                    result = future.result(timeout=self.spec.timeout_sec)
-                except concurrent.futures.TimeoutError:
-                    context.metadata["actionlens_background_execution_may_continue"] = (
-                        not future.cancel()
+            with self._activate_call(context):
+                original_args = self._original_args(bound, context)
+                original_kwargs = self._original_kwargs(bound, context)
+                if self.spec.timeout_sec is not None and self.spec.run_sync_in_thread:
+                    future = self.lens._submit_sync_timeout(
+                        self._call_sync_and_collect_stream,
+                        context,
+                        original_args,
+                        original_kwargs,
                     )
-                    raise
-            else:
-                result = self.func(*original_args, **original_kwargs)
-            if inspect.isgenerator(result):
-                result = self._collect_stream_sync(context, result)
+                    try:
+                        result = future.result(timeout=self.spec.timeout_sec)
+                    except concurrent.futures.TimeoutError:
+                        context.metadata["actionlens_background_execution_may_continue"] = (
+                            not future.cancel()
+                        )
+                        raise
+                else:
+                    result = self.func(*original_args, **original_kwargs)
+                if inspect.isgenerator(result):
+                    result = self._collect_stream_sync(context, result)
         except Exception as exc:  # noqa: BLE001 - mapped into tool protocol.
             execution_error = exc
         finally:
@@ -1359,31 +1403,35 @@ class ToolRuntime:
             await _await_thread(self._record_preflight_result, context, preflight)
             return preflight
         started = datetime.now(timezone.utc)
-        heartbeat = self._start_lease_heartbeat(context)
+        try:
+            heartbeat = self._start_lease_heartbeat(context)
+        except Exception as exc:
+            return self._governance_failure(context, exc, after_execution=False)
         execution_error: Exception | None = None
         result: Any = None
         try:
-            invocation = self.func(
-                *self._original_args(bound, context),
-                **self._original_kwargs(bound, context),
-            )
-            if inspect.isasyncgen(invocation):
-                stream_result = self._collect_stream_async(context, invocation)
-                if self.spec.timeout_sec is not None:
-                    result = await asyncio.wait_for(
-                        stream_result, timeout=self.spec.timeout_sec
-                    )
+            with self._activate_call(context):
+                invocation = self.func(
+                    *self._original_args(bound, context),
+                    **self._original_kwargs(bound, context),
+                )
+                if inspect.isasyncgen(invocation):
+                    stream_result = self._collect_stream_async(context, invocation)
+                    if self.spec.timeout_sec is not None:
+                        result = await asyncio.wait_for(
+                            stream_result, timeout=self.spec.timeout_sec
+                        )
+                    else:
+                        result = await stream_result
                 else:
-                    result = await stream_result
-            else:
-                if self.spec.timeout_sec is not None:
-                    result = await asyncio.wait_for(invocation, timeout=self.spec.timeout_sec)
-                else:
-                    result = await invocation
-                if inspect.isgenerator(result):
-                    result = await _await_thread(
-                        self._collect_stream_sync, context, result
-                    )
+                    if self.spec.timeout_sec is not None:
+                        result = await asyncio.wait_for(invocation, timeout=self.spec.timeout_sec)
+                    else:
+                        result = await invocation
+                    if inspect.isgenerator(result):
+                        result = await _await_thread(
+                            self._collect_stream_sync, context, result
+                        )
         except asyncio.CancelledError:
             try:
                 await _await_thread(self._handle_exception, context, asyncio.CancelledError("Tool execution cancelled."))
@@ -1471,7 +1519,7 @@ class ToolRuntime:
 
     def _start_lease_heartbeat(
         self, context: ToolCallContext
-    ) -> _LeaseHeartbeat | None:
+    ) -> LeaseHandle | None:
         if self.lens.repository is None:
             return None
         key = self._context_key(context)
@@ -1481,13 +1529,12 @@ class ToolRuntime:
             return None
         if self.spec.lease_seconds <= 0:
             return None
-        return _LeaseHeartbeat(
-            self.lens.repository,
+        return self.lens._leases.register(Lease(
             key=key,
             owner_id=str(owner_id),
             fencing_token=int(fencing_token),
             lease_seconds=self.spec.lease_seconds,
-        )
+        ))
 
     @property
     def _side_effect_risk(self) -> bool:
@@ -1524,7 +1571,11 @@ class ToolRuntime:
                 context=context,
                 event_type="tool_call.started",
                 phase="PRE_FLIGHT",
-                metadata={"args": safe_args, "context_source": context.context_source},
+                metadata={
+                    "args": safe_args, "context_source": context.context_source,
+                    "contract_hash": self.contract_hash(),
+                    "runtime_config_hash": self.runtime_config_hash(),
+                },
             )
             try:
                 decision, modified_args = self._decide_policy(context, bound)
@@ -1597,7 +1648,16 @@ class ToolRuntime:
         tool_schema_hash = self._tool_schema_hash()
         context.metadata["actionlens_args_hash"] = args_hash
         context.metadata["actionlens_tool_schema_hash"] = tool_schema_hash
+        if key is None and (self.spec.approval_required or decision.action == "PENDING_APPROVAL"
+                            or resuming_sync_approval):
+            key = self._auto_hash(context, bound)
         existing_record = self.lens.ledger.get(key) if key is not None else None
+        stored_hash = getattr(existing_record, "tool_schema_hash", None)
+        if stored_hash and stored_hash != tool_schema_hash and stored_hash == self._legacy_schema_hash():
+            # v1.5 records contain only a digest. Never guess a match after
+            # tuning: reproduce the original digest or fail closed.
+            tool_schema_hash = stored_hash
+            context.metadata["actionlens_tool_schema_hash"] = tool_schema_hash
         if existing_record is not None and (
             (existing_record.tool_name and existing_record.tool_name != self.spec.name)
             or (existing_record.project and (existing_record.project, existing_record.environment, existing_record.tenant_id)
@@ -1606,9 +1666,8 @@ class ToolRuntime:
             return self._idempotency_conflict(key, existing_record)
         if (self.spec.approval_required or decision.action == "PENDING_APPROVAL"
                 or resuming_sync_approval or (existing_record is not None and existing_record.ticket_id)):
-            if key is None:
-                key = self._auto_hash(context, bound)
-            record = self.lens.ledger.get(key)
+            assert key is not None
+            record = existing_record
             approval_already_granted = False
             if record is not None and (
                 record.tool_name != self.spec.name
@@ -2410,10 +2469,7 @@ class ToolRuntime:
         collector = _StreamCollector(self, context)
         with ExitStack() as resources:
             resources.callback(collector.release)
-            if collector._store_redacted:
-                buffer = resources.enter_context(io.BytesIO())
-            else:
-                buffer = resources.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b"))
+            buffer = resources.enter_context(collector.buffer())
             resources.callback(stream.close)
             try:
                 for chunk in stream:
@@ -2445,10 +2501,7 @@ class ToolRuntime:
         collector = _StreamCollector(self, context)
         with ExitStack() as resources:
             resources.callback(collector.release)
-            if collector._store_redacted:
-                buffer = resources.enter_context(io.BytesIO())
-            else:
-                buffer = resources.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b"))
+            buffer = resources.enter_context(collector.buffer())
             try:
                 async for chunk in stream:
                     await _await_thread(collector.write, buffer, chunk)
@@ -2617,6 +2670,7 @@ class ToolRuntime:
             "tenant_id": context.tenant_id,
             "tool_name": self.spec.name,
             "cache_window": int(time.time() // self.spec.cache_ttl_sec),
+            "cache_ttl_sec": self.spec.cache_ttl_sec,
             "args": args,
             "authorization_scope": scope,
             "authorization_fingerprint": context.authorization_fingerprint,
@@ -2636,7 +2690,32 @@ class ToolRuntime:
         )
         return canonical_operation_hash(args)
 
+    def contract_hash(self) -> str:
+        return canonical_operation_hash({
+            "contract": "actionlens.contract.v2",
+            "name": self.spec.name,
+            "risk": self.spec.risk.value,
+            "idempotency": self.spec.idempotency.value,
+            "key_param": self.spec.idempotency_key_param,
+            "ignore": sorted(set(self.spec.hash_ignore_keys)),
+            "validation": self.spec.validation_mode,
+            "fencing": self.spec.fencing_supported,
+            "approval_required": self.spec.approval_required,
+            "parameters": self._input_schema,
+            "external": getattr(self.func, "actionlens_schema_fingerprint", None),
+        })
+
+    def runtime_config_hash(self) -> str:
+        return canonical_operation_hash(self.spec.model_dump(mode="json", exclude={
+            "name", "risk", "idempotency", "idempotency_key_param", "hash_ignore_keys",
+            "validation_mode", "fencing_supported", "approval_required",
+        }))
+
     def _tool_schema_hash(self) -> str:
+        # Keep the stored field name and third-party repository API stable.
+        return self.contract_hash()
+
+    def _legacy_schema_hash(self) -> str:
         spec_payload = self.spec.model_dump(
             mode="json",
             exclude={
@@ -2732,62 +2811,6 @@ class ToolRuntime:
         return kwargs
 
 
-class _LeaseHeartbeat:
-    """Refresh a durable execution lease while a tool body is running."""
-
-    def __init__(
-        self,
-        repository: Any,
-        *,
-        key: str,
-        owner_id: str,
-        fencing_token: int,
-        lease_seconds: float,
-    ) -> None:
-        self._repository = repository
-        self._key = key
-        self._owner_id = owner_id
-        self._fencing_token = fencing_token
-        self._lease_seconds = lease_seconds
-        self._interval_seconds = max(0.001, min(5.0, lease_seconds / 3.0))
-        self._stop = threading.Event()
-        self._failure_lock = threading.Lock()
-        self.failure: Exception | None = None
-        self._thread = threading.Thread(
-            target=self._run,
-            name="actionlens-lease-heartbeat",
-            daemon=True,
-        )
-        self._thread.start()
-
-    @property
-    def failed(self) -> bool:
-        with self._failure_lock:
-            return self.failure is not None
-
-    def stop(self) -> None:
-        self._stop.set()
-        if threading.current_thread() is not self._thread:
-            self._thread.join(timeout=max(0.05, self._interval_seconds * 2))
-
-    def _run(self) -> None:
-        while not self._stop.wait(self._interval_seconds):
-            try:
-                renewed = self._repository.heartbeat(
-                    self._key,
-                    owner_id=self._owner_id,
-                    fencing_token=self._fencing_token,
-                    lease_seconds=self._lease_seconds,
-                )
-                if not renewed:
-                    raise RuntimeError("lease heartbeat lost ownership")
-            except Exception as exc:  # noqa: BLE001 - ownership is no longer provable.
-                with self._failure_lock:
-                    self.failure = exc
-                self._stop.set()
-                return
-
-
 class _StreamedArtifact:
     def __init__(self, *, artifact: ArtifactRef, tail: str, chunks: int) -> None:
         self.artifact = artifact
@@ -2798,97 +2821,6 @@ class _StreamedArtifact:
 class _StreamedArtifactFailure:
     def __init__(self, error: ArtifactPolicyError) -> None:
         self.error = error
-
-
-class _StreamCollector:
-    """Bounded whole-stream redaction, independent of transport chunking.
-
-    Arbitrary regex/context redactors require the complete logical text. Raw
-    redaction staging stays in memory and never spills to a temporary file.
-    """
-
-    def __init__(self, runtime: ToolRuntime, context: ToolCallContext) -> None:
-        self._runtime = runtime
-        self._context = context
-        self._store_redacted = runtime.lens.artifact_store.policy.raw_mode == "redact_then_store"
-        self._visible = io.BytesIO()
-        self._tail = ""
-        self._saw_binary = False
-        self._saw_structured = False
-        self.redacted = False
-        self.chunks = 0
-        self._staged_bytes = 0
-        self._reserved_bytes = 0
-        self._deadline = (time.monotonic() + runtime.spec.timeout_sec
-                          if runtime.spec.timeout_sec is not None else None)
-        self._run_key = runtime.lens.artifact_store._run_id_from_metadata(runtime._artifact_metadata(context))
-
-    @property
-    def tail(self) -> str:
-        return self._tail
-
-    @property
-    def media_type(self) -> str:
-        if self._store_redacted and self._saw_binary:
-            return "text/plain; charset=utf-8"
-        if self._saw_binary:
-            return "application/octet-stream"
-        return "application/x-ndjson" if self._saw_structured else "text/plain; charset=utf-8"
-
-    def write(self, destination: Any, chunk: Any) -> None:
-        policy = self._runtime.spec.output
-        if self.chunks >= policy.max_stream_chunks:
-            raise ArtifactPolicyError("stream staging chunk budget exceeded")
-        if self._deadline is not None and time.monotonic() >= self._deadline:
-            raise TimeoutError("stream collection deadline exceeded")
-        if isinstance(chunk, (str, bytes, bytearray, memoryview)) and len(chunk) > policy.max_stream_bytes - self._staged_bytes:
-            raise ArtifactPolicyError("stream staging byte budget exceeded")
-        if isinstance(chunk, str):
-            raw = visible = chunk.encode("utf-8")
-        elif isinstance(chunk, (bytes, bytearray, memoryview)):
-            self._saw_binary = True
-            raw = visible = bytes(chunk)
-        else:
-            self._saw_structured = True
-            raw = _json_bytes(_json_safe_value(chunk)) + b"\n"
-            # Record keys have semantic boundaries. Text/regex matching is
-            # still deferred until the complete stream is available.
-            visible = _json_bytes(self._runtime.redact(chunk, self._context)) + b"\n"
-        if self._staged_bytes + len(raw) > policy.max_stream_bytes or self._visible.tell() + len(visible) > policy.max_stream_bytes:
-            raise ArtifactPolicyError("stream staging byte budget exceeded")
-        self._runtime.lens.artifact_store._reserve_usage(self._run_key, len(raw))
-        self._reserved_bytes += len(raw)
-        self._staged_bytes += len(raw)
-        destination.write(raw)
-        self._visible.write(visible)
-        self.chunks += 1
-
-    def finalize(self, destination: Any) -> None:
-        # Decoding the joined bounded byte stream preserves split UTF-8 code
-        # points; applying arbitrary patterns here covers every split position.
-        visible = self._runtime.redact(self._visible.getvalue().decode("utf-8", errors="replace"), self._context)
-        if not isinstance(visible, str):
-            visible = json.dumps(visible, ensure_ascii=False)
-        payload = visible.encode("utf-8")
-        policy = self._runtime.spec.output
-        if len(payload) > policy.max_stream_bytes:
-            raise ArtifactPolicyError("redacted stream byte budget exceeded")
-        if self._deadline is not None and time.monotonic() >= self._deadline:
-            raise TimeoutError("stream collection deadline exceeded")
-        if self._store_redacted:
-            destination.seek(0)
-            self.redacted = destination.read() != payload
-            destination.seek(0)
-            destination.truncate()
-            destination.write(payload)
-        tail = payload[-policy.max_inline_bytes:].decode("utf-8", errors="ignore") if policy.max_inline_bytes else ""
-        self._tail = "\n".join(tail.splitlines()[-policy.streaming_tail_lines:]) if policy.streaming_tail_lines else ""
-        self._visible.close()
-
-    def release(self) -> None:
-        self._runtime.lens.artifact_store._release_usage(self._run_key, self._reserved_bytes)
-        self._reserved_bytes = 0
-        self._visible.close()
 
 
 def _json_safe_value(value: Any) -> Any:
