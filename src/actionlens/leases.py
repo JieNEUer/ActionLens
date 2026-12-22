@@ -7,6 +7,10 @@ import time
 from typing import Any, NamedTuple
 
 
+class OwnershipLost(RuntimeError):
+    pass
+
+
 class Lease(NamedTuple):
     key: str
     owner_id: str
@@ -19,7 +23,10 @@ class LeaseHandle:
         self.coordinator = coordinator
         self.lease = lease
         self.interval = max(0.001, min(5.0, lease.lease_seconds / 3))
-        self.due = time.monotonic() + self.interval
+        now = time.monotonic()
+        self.due = now + self.interval
+        self.deadline = now + 0.9 * lease.lease_seconds
+        self.retries = 0
         self.failure: Exception | None = None
         self.renewing = False
 
@@ -59,6 +66,12 @@ class LeaseCoordinator:
             self._active.discard(handle)
             # A terminal commit must see the result of an in-flight heartbeat.
             self._condition.wait_for(lambda: not handle.renewing)
+            if (
+                time.monotonic() >= handle.deadline
+                and handle.retries
+                and not handle.failed
+            ):
+                handle.failure = TimeoutError("heartbeat safety window elapsed")
 
     def close(self) -> None:
         with self._condition:
@@ -87,7 +100,9 @@ class LeaseCoordinator:
                     self._condition.wait(delay)
                     continue
                 batch = [
-                    h for h in self._active if h.due <= now + min(0.1, h.interval / 4)
+                    h
+                    for h in self._active
+                    if h.due <= now + (0 if h.retries else min(0.1, h.interval / 4))
                 ]
                 for handle in batch:
                     handle.renewing = True
@@ -101,18 +116,41 @@ class LeaseCoordinator:
                 for handle in batch:
                     handle.renewing = False
                     if handle.lease in failures:
-                        handle.failure = failures[handle.lease]
-                        self._active.discard(handle)
+                        error = failures[handle.lease]
+                        current = time.monotonic()
+                        remaining = handle.deadline - current
+                        if isinstance(error, OwnershipLost) or remaining <= 0.002:
+                            handle.failure = error
+                            self._active.discard(handle)
+                        else:
+                            delay = min(
+                                0.05 * 2 ** min(handle.retries, 5), remaining / 2
+                            )
+                            handle.retries += 1
+                            handle.due = current + delay
                     else:
+                        handle.retries = 0
+                        handle.deadline = now + 0.9 * handle.lease.lease_seconds
                         handle.due = now + handle.interval
                 self._condition.notify_all()
 
     def _renew(self, leases: list[Lease]) -> dict[Lease, Exception]:
         renew_many = getattr(self.repository, "heartbeat_many", None)
         if callable(renew_many):
-            renewed = renew_many(leases)
+            try:
+                renewed = renew_many(leases)
+            except Exception as error:
+                # A lock timeout aborts the transaction, even for unrelated rows.
+                # Split only lock conflicts. A service outage needs one retry per batch.
+                if getattr(error, "sqlstate", None) == "55P03" and len(leases) > 1:
+                    middle = len(leases) // 2
+                    return {
+                        **self._renew(leases[:middle]),
+                        **self._renew(leases[middle:]),
+                    }
+                return dict.fromkeys(leases, error)
             return {
-                lease: RuntimeError("lease heartbeat lost ownership")
+                lease: OwnershipLost("lease heartbeat lost ownership")
                 for lease in leases
                 if lease not in renewed
             }
@@ -126,7 +164,7 @@ class LeaseCoordinator:
                     fencing_token=lease.fencing_token,
                     lease_seconds=lease.lease_seconds,
                 ):
-                    failures[lease] = RuntimeError("lease heartbeat lost ownership")
+                    failures[lease] = OwnershipLost("lease heartbeat lost ownership")
             except Exception as exc:
                 failures[lease] = exc
         return failures

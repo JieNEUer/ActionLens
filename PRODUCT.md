@@ -18,7 +18,7 @@ Explain what ActionLens does, why it exists, and which tool-boundary problems it
 Low-intrusion governance at the Python tool boundary. Existing agent frameworks keep orchestration; ActionLens supplies structured output, result budgets, local artifacts, idempotency, approval handoff, and JSONL trajectories.
 
 ## Capabilities and Constraints
-Facts follow README.md, README.zh-CN.md, pyproject.toml, and real source. Python 3.10+, Pydantic v2, MIT. Current repository version is 1.5.6. No invented adoption metrics or exactly-once claims. Interactive website examples are labeled simulated and do not execute Python or send tool calls.
+Facts follow README.md, README.zh-CN.md, pyproject.toml, and real source. Python 3.10+, Pydantic v2, MIT. Current repository version is 1.6.0. No invented adoption metrics or exactly-once claims. Interactive website examples are labeled simulated and do not execute Python or send tool calls.
 
 ## Brand Commitments
 The user requests concise, polished Chinese and English content with an explicit toggle, a pixel or particle direction, few dividing rules, floating transparent surfaces, and purposeful eased motion. Supplied toggle, ASCII shark, and particle-scroll code are references that may be adapted.

@@ -7,12 +7,18 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
+from actionlens.artifacts.catalog import CATALOG_SQL
 from actionlens.leases import Lease
 from actionlens.ledger.memory import LedgerRecord
 from actionlens.models import ApprovalTicket, OutboxRecord, RiskLevel, TrajectoryEvent
+from actionlens.outbox import destinations
+from actionlens.quota import PostgresQuotaStore
 from actionlens.repository import BeginKind, StaleFenceError, approval_expiry_event
+from actionlens.security import PostgresFlowStore
 
-POSTGRES_MIGRATION_SQL = """
+POSTGRES_MIGRATION_SQL = (
+    CATALOG_SQL
+    + """
 CREATE TABLE IF NOT EXISTS actionlens_schema_migrations (
   version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
 );
@@ -21,6 +27,8 @@ CREATE TABLE IF NOT EXISTS actionlens_call_budgets (
   calls bigint NOT NULL, tools jsonb NOT NULL, expires_at timestamptz NOT NULL,
   PRIMARY KEY(budget_id, project, run_id, scope)
 );
+ALTER TABLE actionlens_call_budgets ADD COLUMN IF NOT EXISTS quota jsonb NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS actionlens_flow(scope text PRIMARY KEY, state jsonb NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_al_budget_expiry ON actionlens_call_budgets(expires_at);
 CREATE TABLE IF NOT EXISTS actionlens_governance_ledger (
   key text PRIMARY KEY, project text NOT NULL, environment text NOT NULL, tenant_id text,
@@ -31,7 +39,10 @@ CREATE TABLE IF NOT EXISTS actionlens_governance_ledger (
   fencing_token bigint NOT NULL DEFAULT 0, last_error text,
   created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL
 );
+ALTER TABLE actionlens_governance_ledger ADD COLUMN IF NOT EXISTS principal jsonb;
 CREATE INDEX IF NOT EXISTS idx_al_gov_status ON actionlens_governance_ledger(status);
+CREATE INDEX IF NOT EXISTS idx_al_pending_scope ON actionlens_governance_ledger(project,environment,run_id)
+  WHERE status='APPROVAL_PENDING';
 CREATE INDEX IF NOT EXISTS idx_al_gov_ticket ON actionlens_governance_ledger(ticket_id)
   WHERE ticket_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS actionlens_approval_tickets (
@@ -41,6 +52,7 @@ CREATE TABLE IF NOT EXISTS actionlens_approval_tickets (
   approved_at timestamptz, expires_at timestamptz, metadata_json jsonb NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_al_ticket_queue ON actionlens_approval_tickets(status,requested_at,ticket_id);
+CREATE INDEX IF NOT EXISTS idx_al_ticket_page ON actionlens_approval_tickets(requested_at,ticket_id);
 CREATE INDEX IF NOT EXISTS idx_al_ticket_expiry ON actionlens_approval_tickets(expires_at)
   WHERE status IN ('PENDING','APPROVED') AND expires_at IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_al_ticket_active_key ON actionlens_approval_tickets(idempotency_key)
@@ -51,11 +63,35 @@ CREATE TABLE IF NOT EXISTS actionlens_outbox (
   delivered_at timestamptz, claimed_by text, claim_expires_at timestamptz, dead_letter_at timestamptz,
   terminated_at timestamptz, created_at timestamptz NOT NULL
 );
+ALTER TABLE actionlens_outbox ADD COLUMN IF NOT EXISTS destination_id text NOT NULL DEFAULT 'default';
+ALTER TABLE actionlens_outbox ADD COLUMN IF NOT EXISTS partition_key text;
 ALTER TABLE actionlens_outbox ADD COLUMN IF NOT EXISTS dead_letter_at timestamptz;
 ALTER TABLE actionlens_outbox ADD COLUMN IF NOT EXISTS terminated_at timestamptz;
 -- v1.1 created this broad index. The claim query has stricter terminal-state
 -- predicates, so the partial index below is smaller and is the intended plan.
 DROP INDEX IF EXISTS idx_al_outbox_ready;
+CREATE INDEX IF NOT EXISTS idx_al_order_partition ON actionlens_outbox(destination_id,partition_key,created_at,delivery_id)
+  WHERE partition_key IS NOT NULL AND delivered_at IS NULL AND dead_letter_at IS NULL AND terminated_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_al_outbox_exceptions ON actionlens_outbox(terminated_at,dead_letter_at)
+  WHERE delivered_at IS NULL AND (terminated_at IS NOT NULL OR dead_letter_at IS NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_al_claimed ON actionlens_outbox(claimed_by) WHERE claimed_by IS NOT NULL;
+CREATE TABLE IF NOT EXISTS actionlens_delivery_counts(bucket integer PRIMARY KEY,n bigint NOT NULL);
+INSERT INTO actionlens_delivery_counts SELECT hashtext(delivery_id)&63,count(*) FROM actionlens_outbox
+ WHERE delivered_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM actionlens_schema_migrations WHERE version=12)
+ GROUP BY 1 ON CONFLICT DO NOTHING;
+CREATE OR REPLACE FUNCTION actionlens_delivery_delta() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE delta int := 0;
+BEGIN
+ IF TG_OP <> 'INSERT' AND OLD.delivered_at IS NOT NULL THEN delta:=delta-1; END IF;
+ IF TG_OP <> 'DELETE' AND NEW.delivered_at IS NOT NULL THEN delta:=delta+1; END IF;
+ IF delta<>0 THEN
+ INSERT INTO actionlens_delivery_counts VALUES(hashtext(COALESCE(NEW.delivery_id,OLD.delivery_id))&63,delta)
+ ON CONFLICT(bucket) DO UPDATE SET n=actionlens_delivery_counts.n+excluded.n;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER actionlens_delivery_change AFTER INSERT OR UPDATE OF delivered_at OR DELETE ON actionlens_outbox
+ FOR EACH ROW EXECUTE FUNCTION actionlens_delivery_delta();
 CREATE INDEX IF NOT EXISTS idx_al_outbox_claim_v11
   ON actionlens_outbox(next_retry_at,created_at)
   WHERE delivered_at IS NULL AND dead_letter_at IS NULL AND terminated_at IS NULL;
@@ -64,10 +100,12 @@ CREATE INDEX IF NOT EXISTS idx_al_outbox_retention_v11 ON actionlens_outbox(deli
 INSERT INTO actionlens_schema_migrations(version) VALUES (5) ON CONFLICT(version) DO NOTHING;
 INSERT INTO actionlens_schema_migrations(version) VALUES (10) ON CONFLICT(version) DO NOTHING;
 INSERT INTO actionlens_schema_migrations(version) VALUES (11) ON CONFLICT(version) DO NOTHING;
+INSERT INTO actionlens_schema_migrations(version) VALUES (12) ON CONFLICT(version) DO NOTHING;
 """
+)
 
-LATEST_SCHEMA_VERSION = 11
-MIN_COMPATIBLE_SCHEMA_VERSION = 10
+LATEST_SCHEMA_VERSION = 12
+MIN_COMPATIBLE_SCHEMA_VERSION = 12
 MIGRATION_LOCK_ID = 0x4143544C454E53
 
 
@@ -79,7 +117,7 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class PostgresGovernanceRepository:
+class PostgresGovernanceRepository(PostgresQuotaStore, PostgresFlowStore):
     """PostgreSQL repository; all governance transitions and outbox writes are atomic."""
 
     def __init__(
@@ -265,12 +303,6 @@ class PostgresGovernanceRepository:
                 (budget_id, project, run_id, json.dumps([environment, tenant]), tool, ttl,
                  tool, tool, ttl, tool),
             ).fetchone()
-            conn.execute(
-                """DELETE FROM actionlens_call_budgets WHERE ctid IN (
-                     SELECT ctid FROM actionlens_call_budgets WHERE expires_at <= now()
-                     ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED
-                   )"""
-            )
             return row["calls"], row["tool_calls"]
 
     def reset_budget(self, *, project: str, run_id: str, budget_id: str, context: Any) -> None:
@@ -300,6 +332,16 @@ class PostgresGovernanceRepository:
                 (key, *fields, call_id, args_hash, tool_schema_hash, owner_id, lease, now, now, now),
             ).fetchone()
             if row is not None:
+                if getattr(context, "principal", None):
+                    conn.execute(
+                        "UPDATE actionlens_governance_ledger SET principal=%s WHERE key=%s",
+                        (
+                            self._json_adapter(
+                                context.principal.model_dump(mode="json")
+                            ),
+                            key,
+                        ),
+                    )
                 now = _now()
                 row = conn.execute(
                     "UPDATE actionlens_governance_ledger SET heartbeat_at=%s,lease_expires_at=%s,updated_at=%s WHERE key=%s RETURNING *",
@@ -330,6 +372,9 @@ class PostgresGovernanceRepository:
             if record.status in {"EXECUTING", "PENDING"} and expired:
                 if not bool(getattr(spec, "fencing_supported", False)):
                     row = conn.execute("UPDATE actionlens_governance_ledger SET status='UNCERTAIN',hit_count=hit_count+1,updated_at=%s WHERE key=%s RETURNING *", (now, key)).fetchone()
+                    from actionlens.repository import uncertain_event
+
+                    self._outbox(conn, uncertain_event(record))
                     return "uncertain", _ledger(row)
                 reacquire = True
             if reacquire:
@@ -352,6 +397,13 @@ class PostgresGovernanceRepository:
         if not leases:
             return set()
         with self._connection() as conn, conn.transaction():
+            # Keep lock contention inside the renewal safety window.
+            conn.execute(
+                "SELECT set_config('lock_timeout',%s,true)",
+                (
+                    f"{max(1, min(250, int(min(x.lease_seconds for x in leases) * 100)))}ms",
+                ),
+            )
             rows = conn.execute(
                 """WITH requests AS (
                      SELECT * FROM unnest(%s::text[], %s::text[], %s::bigint[], %s::float8[])
@@ -360,7 +412,7 @@ class PostgresGovernanceRepository:
                      SELECT l.key, r.seconds FROM actionlens_governance_ledger l
                      JOIN requests r ON l.key=r.key
                      WHERE l.status='EXECUTING' AND l.owner_id=r.owner_id
-                       AND l.fencing_token=r.fencing_token
+                       AND l.fencing_token=r.fencing_token AND l.lease_expires_at>clock_timestamp()
                      ORDER BY l.key FOR UPDATE OF l
                    )
                    UPDATE actionlens_governance_ledger l
@@ -372,6 +424,56 @@ class PostgresGovernanceRepository:
             ).fetchall()
         renewed = {(row["key"], row["owner_id"], row["fencing_token"]) for row in rows}
         return {lease for lease in leases if lease[:3] in renewed}
+
+    def _ticket_hold(self, conn, record, ticket, *, release=False):
+        # All budgets in the same run, including the artifact budget. Lock in
+        # a stable order and freeze the remaining idle time in this transaction.
+        scope = (record.project, record.environment, record.tenant_id, record.run_id)
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s,1))", (json.dumps(scope),)
+        )
+        rows = conn.execute(
+            """SELECT budget_id,quota,expires_at FROM actionlens_call_budgets
+             WHERE project=%s AND run_id=%s AND scope=%s ORDER BY budget_id FOR UPDATE""",
+            (
+                record.project,
+                record.run_id,
+                json.dumps([record.environment, record.tenant_id]),
+            ),
+        ).fetchall()
+        now = conn.execute("SELECT clock_timestamp() AS t").fetchone()["t"]
+        for row in rows:
+            state = row["quota"]
+            holds = state.setdefault("holds", {})
+            expiry = row["expires_at"]
+            if release:
+                if ticket.ticket_id not in holds:
+                    continue
+                del holds[ticket.ticket_id]
+                if not holds:
+                    expiry = max(
+                        expiry, now + timedelta(seconds=state.pop("remaining", 0))
+                    )
+            else:
+                if not holds and expiry <= now and not state.get("active"):
+                    continue
+                if not holds:
+                    state["remaining"] = max(0, (expiry - now).total_seconds())
+                holds[ticket.ticket_id] = (
+                    ticket.expires_at.timestamp() if ticket.expires_at else None
+                )
+            conn.execute(
+                """UPDATE actionlens_call_budgets SET quota=%s,expires_at=%s
+                WHERE budget_id=%s AND project=%s AND run_id=%s AND scope=%s""",
+                (
+                    self._json_adapter(state),
+                    expiry,
+                    row["budget_id"],
+                    record.project,
+                    record.run_id,
+                    json.dumps([record.environment, record.tenant_id]),
+                ),
+            )
 
     def create_approval(
         self, key: str, *, ticket: ApprovalTicket, context: Any, spec: Any,
@@ -412,8 +514,19 @@ class PostgresGovernanceRepository:
                 (ticket.ticket_id,ticket.idempotency_key,ticket.call_id,ticket.tool_name,self._json_adapter(ticket.safe_args),
                  ticket.risk.value,ticket.reason,ticket.status,ticket.requested_at,ticket.expires_at,self._json_adapter(ticket.metadata)),
             )
+            if getattr(context, "principal", None):
+                conn.execute(
+                    "UPDATE actionlens_governance_ledger SET principal=%s WHERE key=%s",
+                    (
+                        self._json_adapter(context.principal.model_dump(mode="json")),
+                        key,
+                    ),
+                )
             self._outbox(conn, event)
-            row = conn.execute("SELECT * FROM actionlens_governance_ledger WHERE key=%s", (key,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM actionlens_governance_ledger WHERE key=%s", (key,)
+            ).fetchone()
+            self._ticket_hold(conn, _ledger(row), ticket)
             return ticket, _ledger(row), True
 
     def decide_approval(
@@ -441,6 +554,8 @@ class PostgresGovernanceRepository:
                  now if status == "APPROVED" else None, ticket_id),
             ).fetchone()
             conn.execute("UPDATE actionlens_governance_ledger SET status=%s,updated_at=%s WHERE ticket_id=%s AND status='APPROVAL_PENDING'", (status, now, ticket_id))
+            if ledger_row:
+                self._ticket_hold(conn, _ledger(ledger_row), current, release=True)
             self._outbox(conn, event)
             return _ticket(row)
 
@@ -499,7 +614,20 @@ class PostgresGovernanceRepository:
         if (limit is not None and limit <= 0) or offset < 0:
             raise ValueError("limit must be positive and offset non-negative")
         with self._connection() as conn, conn.transaction():
-            # Expire before filtering or paging. Like decide_approval, lock
+            query = "SELECT * FROM actionlens_approval_tickets"
+            params: list[Any] = []
+            if status is not None:
+                query += " WHERE status=%s"
+                params.append(status)
+            query += " ORDER BY requested_at,ticket_id LIMIT %s OFFSET %s"
+            rows = conn.execute(query, (*params, limit, offset)).fetchall()
+            return [_ticket(row) for row in rows]
+
+    def expire_due_tickets(self, limit=100):
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        with self._connection() as conn, conn.transaction():
+            # Like decide_approval, lock
             # ledgers first. Never expire an already executing/finished ticket.
             now = conn.execute("SELECT clock_timestamp() AS cutoff").fetchone()["cutoff"]
             due = conn.execute(
@@ -507,7 +635,8 @@ class PostgresGovernanceRepository:
                    JOIN actionlens_governance_ledger l ON l.ticket_id=t.ticket_id
                    WHERE t.status IN ('PENDING','APPROVED') AND t.expires_at <= %s
                      AND l.status IN ('APPROVAL_PENDING','APPROVED','FAILED_RETRYABLE','FAILED')
-                   ORDER BY l.key FOR UPDATE OF l""", (now,),
+                   ORDER BY t.expires_at, l.key LIMIT %s FOR UPDATE OF l SKIP LOCKED""",
+                (now, limit),
             ).fetchall()
             if due:
                 records = {row["ticket_id"]: _ledger(row) for row in due}
@@ -526,23 +655,9 @@ class PostgresGovernanceRepository:
                         approval_expiry_event(_ticket(row), records[row["ticket_id"]])
                         for row in expired
                     ]
-                    conn.execute(
-                        """INSERT INTO actionlens_outbox
-                           (delivery_id,event_id,event_json,next_retry_at,created_at)
-                           SELECT 'delivery-' || (e->>'event_id'), e->>'event_id', e, now(), now()
-                           FROM jsonb_array_elements(%s::jsonb) e""",
-                        (self._json_adapter([
-                            e.model_dump(mode="json", exclude_none=True) for e in events
-                        ]),),
-                    )
-            query = "SELECT * FROM actionlens_approval_tickets"
-            params: list[Any] = []
-            if status is not None:
-                query += " WHERE status=%s"
-                params.append(status)
-            query += " ORDER BY requested_at,ticket_id LIMIT %s OFFSET %s"
-            rows = conn.execute(query, (*params, limit, offset)).fetchall()
-            return [_ticket(row) for row in rows]
+                    for event in events:
+                        self._outbox(conn, event)
+            return len(expired) if due else 0
 
     def expire_ticket(self, ticket_id: str, *, event: TrajectoryEvent | None = None) -> ApprovalTicket | None:
         with self._connection() as conn, conn.transaction():
@@ -561,7 +676,14 @@ class PostgresGovernanceRepository:
         self._outbox(conn, event or approval_expiry_event(ticket, record))
         return ticket.model_copy(update={"status": "EXPIRED"})
 
-    def claim_outbox(self, *, worker_id: str, limit: int = 100, claim_seconds: float = 30.0) -> list[OutboxRecord]:
+    def claim_outbox(
+        self,
+        *,
+        destination_id: str = "default",
+        worker_id: str,
+        limit: int = 100,
+        claim_seconds: float = 30.0,
+    ) -> list[OutboxRecord]:
         if limit <= 0:
             raise ValueError("limit must be positive")
         if claim_seconds <= 0:
@@ -570,8 +692,12 @@ class PostgresGovernanceRepository:
         with self._connection() as conn, conn.transaction():
             rows = conn.execute(
                 """WITH candidates AS (
-                     SELECT delivery_id FROM actionlens_outbox
-                     WHERE delivered_at IS NULL AND next_retry_at<=%s
+                     SELECT delivery_id FROM actionlens_outbox q
+                     WHERE destination_id=%s AND (q.partition_key IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM actionlens_outbox p WHERE p.destination_id=q.destination_id
+                       AND p.partition_key=q.partition_key AND p.delivered_at IS NULL
+                       AND p.terminated_at IS NULL AND p.dead_letter_at IS NULL
+                       AND (p.created_at,p.delivery_id)<(q.created_at,q.delivery_id))) AND delivered_at IS NULL AND next_retry_at<=%s
                        AND dead_letter_at IS NULL AND terminated_at IS NULL
                        AND (claim_expires_at IS NULL OR claim_expires_at<=%s)
                      ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT %s
@@ -580,9 +706,23 @@ class PostgresGovernanceRepository:
                    SET claimed_by=%s, claim_expires_at=%s
                    FROM candidates WHERE outbox.delivery_id=candidates.delivery_id
                    RETURNING outbox.*""",
-                (now, now, limit, worker_id, now + timedelta(seconds=claim_seconds)),
+                (
+                    destination_id,
+                    now,
+                    now,
+                    limit,
+                    worker_id,
+                    now + timedelta(seconds=claim_seconds),
+                ),
             ).fetchall()
             return [_outbox(row) for row in rows]
+
+    def renew_outbox(self, *, worker_id, claim_seconds):
+        with self._connection() as conn, conn.transaction():
+            return conn.execute(
+                "UPDATE actionlens_outbox SET claim_expires_at=clock_timestamp()+%s WHERE claimed_by=%s AND claim_expires_at>clock_timestamp()",
+                (timedelta(seconds=claim_seconds), worker_id),
+            ).rowcount
 
     def ack_outbox(self, delivery_id: str, *, worker_id: str) -> bool:
         with self._connection() as conn, conn.transaction():
@@ -651,17 +791,19 @@ class PostgresGovernanceRepository:
     def outbox_stats(self) -> dict[str, int | float | None]:
         with self._connection() as conn:
             row = conn.execute(
-                """SELECT
-                   COUNT(*) FILTER (WHERE delivered_at IS NULL AND dead_letter_at IS NULL
-                                    AND terminated_at IS NULL) AS pending,
-                   COUNT(*) FILTER (WHERE delivered_at IS NOT NULL) AS delivered,
-                   COUNT(*) FILTER (WHERE dead_letter_at IS NOT NULL
-                                    AND terminated_at IS NULL) AS dead_letter,
-                   COUNT(*) FILTER (WHERE terminated_at IS NOT NULL) AS terminated,
-                   EXTRACT(EPOCH FROM now() - MIN(created_at) FILTER
-                     (WHERE delivered_at IS NULL AND dead_letter_at IS NULL
-                      AND terminated_at IS NULL)) AS oldest_pending_lag_seconds
-                   FROM actionlens_outbox"""
+                """WITH exceptions AS (
+                     SELECT count(*) FILTER(WHERE terminated_at IS NULL) AS dead_letter,
+                            count(terminated_at) AS terminated
+                     FROM actionlens_outbox WHERE delivered_at IS NULL
+                       AND (terminated_at IS NOT NULL OR dead_letter_at IS NOT NULL)
+                   )
+                   SELECT count(*) AS pending,
+                     (SELECT COALESCE(SUM(n),0) FROM actionlens_delivery_counts) AS delivered,
+                     (SELECT dead_letter FROM exceptions) AS dead_letter,
+                     (SELECT terminated FROM exceptions) AS terminated,
+                     EXTRACT(EPOCH FROM now() - MIN(created_at)) AS oldest_pending_lag_seconds
+                   FROM actionlens_outbox WHERE delivered_at IS NULL
+                     AND dead_letter_at IS NULL AND terminated_at IS NULL"""
             ).fetchone()
         return {
             "pending": int(row["pending"]), "delivered": int(row["delivered"]),
@@ -708,7 +850,26 @@ class PostgresGovernanceRepository:
 
     def _outbox(self, conn: Any, event: TrajectoryEvent) -> None:
         now=_now()
-        conn.execute("INSERT INTO actionlens_outbox(delivery_id,event_id,event_json,next_retry_at,created_at) VALUES (%s,%s,%s,%s,%s) ON CONFLICT(event_id) DO NOTHING", (f"delivery-{uuid4().hex}",event.event_id,self._json_adapter(event.model_dump(mode="json", exclude_none=True)),now,now))
+        for destination, identity, partition in destinations(self, event):
+            conn.execute(
+                """INSERT INTO actionlens_outbox(delivery_id,event_id,event_json,next_retry_at,created_at,destination_id,partition_key)
+               VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(event_id) DO NOTHING""",
+                (
+                    f"delivery-{uuid4().hex}",
+                    identity,
+                    self._json_adapter(
+                        event.model_dump(mode="json", exclude_none=True)
+                    ),
+                    now,
+                    now,
+                    destination,
+                    partition,
+                ),
+            )
+
+    def enqueue_event(self, event):
+        with self._connection() as conn, conn.transaction():
+            self._outbox(conn, event)
 
 
 class _LedgerView:
@@ -736,7 +897,31 @@ def _json_value(value: Any) -> Any:
 
 
 def _ledger(row: Any) -> LedgerRecord:
-    return LedgerRecord(key=row["key"],status=row["status"],call_id=row["call_id"],created_at=row["created_at"],updated_at=row["updated_at"],hit_count=row["hit_count"],output=_json_value(row["output_json"]),ticket_id=row["ticket_id"],project=row["project"],environment=row["environment"],tenant_id=row["tenant_id"],session_id=row["session_id"],run_id=row["run_id"],tool_name=row["tool_name"],args_hash=row["args_hash"],tool_schema_hash=row["tool_schema_hash"],owner_id=row["owner_id"],lease_expires_at=row["lease_expires_at"],heartbeat_at=row["heartbeat_at"],attempt=row["attempt"],fencing_token=row["fencing_token"],last_error=row["last_error"])
+    return LedgerRecord(
+        principal=row.get("principal"),
+        key=row["key"],
+        status=row["status"],
+        call_id=row["call_id"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        hit_count=row["hit_count"],
+        output=_json_value(row["output_json"]),
+        ticket_id=row["ticket_id"],
+        project=row["project"],
+        environment=row["environment"],
+        tenant_id=row["tenant_id"],
+        session_id=row["session_id"],
+        run_id=row["run_id"],
+        tool_name=row["tool_name"],
+        args_hash=row["args_hash"],
+        tool_schema_hash=row["tool_schema_hash"],
+        owner_id=row["owner_id"],
+        lease_expires_at=row["lease_expires_at"],
+        heartbeat_at=row["heartbeat_at"],
+        attempt=row["attempt"],
+        fencing_token=row["fencing_token"],
+        last_error=row["last_error"],
+    )
 
 
 def _ticket(row: Any) -> ApprovalTicket:
@@ -745,4 +930,16 @@ def _ticket(row: Any) -> ApprovalTicket:
 
 def _outbox(row: Any) -> OutboxRecord:
     event=_json_value(row["event_json"])
-    return OutboxRecord(delivery_id=row["delivery_id"],event=TrajectoryEvent.model_validate(event),attempt=row["attempt"],next_retry_at=row["next_retry_at"],last_error=row["last_error"],delivered_at=row["delivered_at"],claimed_by=row["claimed_by"],claim_expires_at=row["claim_expires_at"],dead_letter_at=row.get("dead_letter_at"),terminated_at=row.get("terminated_at"))
+    return OutboxRecord(
+        destination_id=row["destination_id"],
+        delivery_id=row["delivery_id"],
+        event=TrajectoryEvent.model_validate(event),
+        attempt=row["attempt"],
+        next_retry_at=row["next_retry_at"],
+        last_error=row["last_error"],
+        delivered_at=row["delivered_at"],
+        claimed_by=row["claimed_by"],
+        claim_expires_at=row["claim_expires_at"],
+        dead_letter_at=row.get("dead_letter_at"),
+        terminated_at=row.get("terminated_at"),
+    )

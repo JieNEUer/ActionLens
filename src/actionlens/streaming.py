@@ -9,11 +9,21 @@ import tempfile
 import time
 from contextlib import contextmanager
 from hashlib import sha256
-from typing import Any
+from typing import Any, Protocol
 
 from .artifacts import ArtifactPolicyError
 from .projection import json_value
 from .redaction import REDACTED
+from .security import inspect_text
+
+
+class RedactionStreamSession(Protocol):
+    def feed(self, text: str, final: bool) -> str: ...
+
+
+class StreamingRedactor(Protocol):
+    def create_session(self, context) -> RedactionStreamSession: ...
+
 
 _BLOCK = 16 * 1024
 _WHOLE_TEXT_LIMIT = 256 * 1024
@@ -132,7 +142,19 @@ class StreamCollector:
         self._runtime = runtime
         self._context = context
         self._store = runtime.lens.artifact_store
-        self._store_redacted = self._store.policy.raw_mode == "redact_then_store"
+        self._store_redacted = (
+            self._store.policy.raw_mode == "redact_then_store"
+            or runtime.lens.output_inspector is not None
+        )
+        self._metadata = runtime._artifact_metadata(context)
+        self._metadata["stored_redacted"] = self._store_redacted
+        self._multipart = hasattr(self._store, "multipart")
+        self._session = (
+            runtime.lens.streaming_redactor.create_session(context)
+            if runtime.lens.streaming_redactor
+            else None
+        )
+        self._label = runtime._output_label(context)
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._tail = b""
         self._raw_hash = sha256()
@@ -147,27 +169,44 @@ class StreamCollector:
             if runtime.spec.timeout_sec is not None
             else None
         )
-        self._run_key = self._store._run_id_from_metadata(
-            runtime._artifact_metadata(context)
+        self._run_key = (
+            None
+            if self._multipart
+            else self._store._run_id_from_metadata(self._metadata)
         )
         self._whole: bytearray | None = None
         try:
             # Mirror ToolRuntime.redact's two ordered passes. A host transform
             # may depend on the entire string, so never apply it to fragments.
-            if runtime.lens.redactor is not None:
+            if runtime.lens.redactor is not None and self._session is None:
                 raise ValueError("contextual redactor")
             self._windows = [
                 _Window(p) for p in runtime.spec.output.redact_patterns * 2
             ]
-            if sum(w.overlap for w in self._windows) > 4 * _BLOCK:
+            if self._session:
+                self._windows.insert(len(self._windows) // 2, self._session)
+            if sum(getattr(w, "overlap", 0) for w in self._windows) > 4 * _BLOCK:
                 raise ValueError("excessive aggregate overlap")
         except ValueError:
-            self._whole = bytearray()
+            if self._session:
+                # Contextual host sessions must explicitly cover unsupported expressions.
+                if not set(runtime.spec.output.redact_patterns) <= set(
+                    getattr(self._session, "handled_patterns", ())
+                ):
+                    raise ArtifactPolicyError(
+                        "session must cover all contextual patterns"
+                    ) from None
+                self._windows = [self._session]
+            else:
+                self._whole = bytearray()
 
     @contextmanager
     def buffer(self):
         # Only the final, policy-approved payload may spill in redact_then_store.
-        if self._store.encryption_provider is not None:
+        if self._multipart:
+            with self._store.multipart(self._metadata) as writer:
+                yield writer
+        elif self._store.encryption_provider is not None:
             with tempfile.TemporaryFile(mode="w+b") as file:
                 yield _EncryptedSpool(file)
         else:
@@ -243,11 +282,12 @@ class StreamCollector:
             > self._runtime.spec.output.max_stream_bytes
         ):
             raise ArtifactPolicyError("stream staging byte budget exceeded")
-        self._store._reserve_usage(self._run_key, len(raw))
+        if not self._multipart:
+            self._store._reserve_usage(self._run_key, len(raw))
         self._staged_bytes += len(raw)
-        if self._store_redacted:
-            self._raw_hash.update(raw)
-        else:
+        self._raw_hash.update(raw)
+        if not self._store_redacted:
+            self._runtime.lens.accounting.grow(self._context, len(raw))
             destination.write(raw)
         if self._whole is not None:
             if self._visible_bytes > _WHOLE_TEXT_LIMIT:
@@ -270,11 +310,16 @@ class StreamCollector:
 
     def _emit(self, destination: Any, payload: bytes) -> None:
         policy = self._runtime.spec.output
+        if self._runtime.lens.output_inspector:
+            payload = inspect_text(
+                self._runtime.lens, payload.decode(), self._label
+            ).encode()
         self._written += len(payload)
         if self._written > policy.max_stream_bytes:
             raise ArtifactPolicyError("redacted stream byte budget exceeded")
+        self._visible_hash.update(payload)
         if self._store_redacted:
-            self._visible_hash.update(payload)
+            self._runtime.lens.accounting.grow(self._context, len(payload))
             destination.write(payload)
         if policy.max_inline_bytes and policy.streaming_tail_lines:
             self._tail = (self._tail + payload)[-policy.max_inline_bytes :]
@@ -289,13 +334,23 @@ class StreamCollector:
             if not isinstance(visible, str):
                 visible = json.dumps(visible, ensure_ascii=False)
             self._emit(destination, visible.encode())
-        self.redacted = (
-            self._store_redacted
-            and self._raw_hash.digest() != self._visible_hash.digest()
-        )
+        self.redacted = self._raw_hash.digest() != self._visible_hash.digest()
         self._check_time()
 
+    def persist(self, buffer):
+        self.release()
+        kwargs = dict(
+            media_type=self.media_type,
+            redacted=self.redacted,
+            preview="Streaming output stored as an artifact.",
+        )
+        if self._multipart:
+            return buffer.finish(**kwargs)
+        buffer.seek(0)
+        return self._store.put_stream(buffer, metadata=self._metadata, **kwargs)
+
     def release(self) -> None:
-        self._store._release_usage(self._run_key, self._staged_bytes)
+        if not self._multipart:
+            self._store._release_usage(self._run_key, self._staged_bytes)
         self._staged_bytes = 0
         self._whole = None

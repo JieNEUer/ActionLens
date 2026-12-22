@@ -76,13 +76,17 @@ continue-as-new identity remain explicit host decisions.
 
 ## Budgets and storage capabilities
 
-Local budgets are bounded and preserve active counters. Both call and artifact
-budgets support opt-in idle expiry. Configure an idle period longer than any
-valid pause because expiry restarts the allowance. A PostgreSQL-backed
-`BudgetPolicy` atomically increments run and tool attempts under one
-budget ID, project, environment, tenant and run. It uses the database clock
-and removes up to 32 expired scopes per charge. Rerun the additive migration
-before enabling this store. Storage errors fail preflight.
+Built-in policies reserve calls, per-tool counts, integer cost in micros,
+artifact bytes and concurrent slots by project, environment, tenant, run
+and budget ID. A successful call settles usage and advances the idle clock.
+Denials and releases do not advance it. Set a cost ceiling on the tool with
+`cost_micros` and report a lower actual cost via `__al_ctx.actual_cost_micros`.
+The legacy third-party `charge_call` interface still counts attempts.
+
+Use the same PostgreSQL repository for tickets and quotas. Pending approvals
+freeze the remaining idle interval until a decision or expiry. Other workflow
+pauses still count as idle. A lost worker releases its reservations through
+lease expiry. The file store has its own process-local byte counter.
 
 Use `lens.reset_run(run_id, context=ctx)` to release only one tenant/environment
 scope. The legacy call without a context releases all matching scopes, so call
@@ -90,7 +94,6 @@ it only after all of those runs have finished.
 Artifact quota counts cumulative plaintext payload writes, including repeated
 writes of deduplicated content; it is not a physical disk-usage meter.
 
-Global byte quotas still require a host-owned artifact store.
 `lens.capabilities()` reports local, distributed or mixed call accounting.
 PostgreSQL health checks use only pending rows. Request `outbox_stats()`
 explicitly for historical totals. The optional OTel sink activates the tool span
@@ -227,3 +230,94 @@ the signed body/header event identity before invoking its check-and-mark hook.
 Export receipts bind consumed bytes rather than rescanning live files. Publishing
 requires the same reusable CI matrix and consumes that run's installed-wheel-tested
 artifact, including the added approval/artifact/export round trip.
+
+## Multi-replica setup
+
+Install `actionlens[postgres,s3]`. Back up the database, drain writers, set
+`ACTIONLENS_POSTGRES_DSN`, run `actionlens migrate` once and check
+`actionlens schema-status` for schema 12 before restarting workers. Allow
+time for index creation and the initial count of delivered outbox rows.
+Existing file references still need their original volume. Switching stores
+does not transfer old files or convert their handles.
+
+The following setup expects a host-provided S3 client, bucket, authorizer,
+identity verifier and database DSN.
+
+```python
+import actionlens as al
+
+repo = al.PostgresGovernanceRepository(dsn)
+store = al.ObjectArtifactStore(
+    al.PostgresArtifactCatalog(repo),
+    al.S3BlobBackend(client, bucket),
+    authorizer=authorizer,
+    policy=al.ArtifactPolicy(
+        raw_mode="redact_then_store", max_bytes_per_run=128 * 1024**2,
+        budget_idle_ttl_sec=86400,
+    ),
+)
+budget = al.BudgetPolicy(
+    store=repo, budget_id="ops", idle_ttl_sec=86400,
+    max_calls_per_run=100, max_concurrency=4, max_cost_micros=100000,
+)
+lens = al.ActionLens(
+    repository=repo, artifact_store=store, policies=[budget],
+    profile="prod_mutation", principal_verifier=verify_principal,
+)
+sweeper = al.ExpirySweeper(repo, artifact_store=store, limit=100)
+sweeper.start()
+try:
+    serve(lens)
+finally:
+    sweeper.close()
+    lens.close()
+    repo.close()
+```
+
+- Configure the same policy IDs, limits, destination IDs and bucket prefix on
+  every replica. The default S3 encryption is SSE-S3. Set `kms_key_id` for
+  SSE-KMS. Keep objects private and configure an incomplete multipart upload
+  lifecycle rule for crashes before the upload ID reaches the catalog.
+  Set the staging lease longer than the largest interval between part uploads.
+  The shared catalog commits visibility and its byte charge together when both
+  use the same repository. Other backends require their own coordination.
+- Ticket lists are read-only. Schedule `expire_due_tickets(limit=100)` or run
+  the sweeper above. Monitor `sweeper.last_error`. Check expiry at dispatch
+  even if a page still lists an overdue ticket. Retain quarantined objects
+  for host review. Restrict scan evidence references to non-secret identifiers.
+- Pass `delivery_lanes={DeliveryLanePolicy("ops"): OperationsSink(notifier)}`
+  with the names imported from ActionLens for independent notifications.
+  Consumers deduplicate by delivery ID. Delivery is at least once. A host
+  scheduler can issue reminders with `actionlens.operations.remind`.
+  Authenticate callbacks before returning an `AuthenticatedDecision`.
+- Declare sensitive inputs with `lens.declare_input`, mark external content
+  with `output_label=DataFlowLabel(integrity="untrusted")` and label sending
+  tools with `egress_scope="external"`. A run with both confidential and
+  untrusted content cannot send externally. Supply trusted run IDs and
+  explicit contexts across restarts. Model pages and search require a safe
+  projection and authorization. A short handle conveys no permission.
+- Production MCP proxies require a trusted registry and stable server ID.
+  Re-register on definition changes. The reference registry uses SQLite.
+  Coordinate approvals and revocations across replicas through a shared
+  implementation. Shadow mode only relaxes an explicit external verdict.
+  The host provides the PDP, output inspectors, principal verification and
+  a stateful streaming redactor for custom patterns spanning input chunks.
+- Use stable business keys when resuming native SDK approvals. Temporal and
+  DBOS runners return serializable pending results. A timed-out synchronous
+  writer may continue until it cooperates with cancellation. Reconcile
+  uncertain side effects against the business system before retrying.
+
+### Outbox retention
+
+Archive acknowledged rows by delivery ID and verify the archive before calling
+`repo.cleanup_outbox(delivered_before=cutoff, limit=1000)` in short batches.
+The delivered total counts retained rows. Deleting them decrements the count.
+Keep pending, retry and dead-letter rows in the active database. Retain receiver
+deduplication keys for at least the longest retry and replay window.
+
+For time partitioning, start with a separate archive table partitioned by
+delivery month. Create the next partition before rotating, copy closed batches,
+compare IDs and counts, then prune the corresponding live rows. Detach an
+archive partition only after its retention period. Partitioning the live queue
+by timestamp would require redesigning its unique event and delivery keys,
+rebuilding triggers and reconciling the counter buckets before cutover.

@@ -25,6 +25,7 @@ from actionlens.models import (
     ArtifactPolicy,
     ArtifactProvenance,
     ArtifactRef,
+    DataFlowLabel,
     MediaMetadata,
 )
 
@@ -426,6 +427,25 @@ class FileArtifactStore:
             return len(payload)
         return self._read_streamed(path, artifact, destination, access_context)
 
+    def iter_bytes(self, artifact, *, context, offset=0):
+        # A single verification pass avoids re-hashing the entire file for each page.
+        with self._store_lock.acquire():
+            ref = self._trusted_artifact(artifact)
+            if not ref.confidentiality.get("encrypted"):
+                self._authorize_read(ref, context)
+                path = self._local_path(ref)
+                self._read_plain_range(path, ref, offset=0, limit=0)
+                with _open_file_no_follow(path) as source:
+                    source.seek(offset)
+                    while data := source.read(65536):
+                        yield data
+                return
+            with tempfile.TemporaryFile(mode="w+b") as verified:
+                self.read_stream(ref, verified, context=context)
+                verified.seek(offset)
+                while data := verified.read(65536):
+                    yield data
+
     def read_to_path(
         self,
         artifact: ArtifactRef,
@@ -457,7 +477,11 @@ class FileArtifactStore:
 
     def _authorize_read(self, artifact: ArtifactRef, access_context: dict[str, Any]) -> None:
         for field, value in artifact.access_scope.items():
-            if field in {"project", "environment", "tenant_id"} and value is not None and access_context.get(field) != value:
+            if (
+                field in {"project", "environment", "tenant_id", "actor_id"}
+                and value is not None
+                and access_context.get(field) != value
+            ):
                 raise ArtifactAccessDenied("artifact ownership scope does not match the reader")
         if self.authorizer is None:
             raise ArtifactAccessDenied("artifact reads require an ArtifactAuthorizer")
@@ -737,10 +761,17 @@ class FileArtifactStore:
         self, path: Path, artifact: ArtifactRef, metadata: dict[str, Any] | None
     ) -> None:
         if artifact.descriptor_id is not None:
+            artifact.artifact_id = "art_" + artifact.descriptor_id
+            artifact.source_tool = (metadata or {}).get("tool_name")
+            if (metadata or {}).get("stored_redacted"):
+                artifact.confidentiality["raw_mode"] = "redact_then_store"
+            artifact.label = DataFlowLabel.model_validate(
+                (metadata or {}).get("label", {})
+            )
             artifact.access_scope = {
                 key: (None if value is None else str(value))
                 for key, value in (metadata or {}).items()
-                if key in {"project", "environment", "tenant_id"}
+                if key in {"project", "environment", "tenant_id", "actor_id"}
             }
             descriptor = path.with_name(f"{path.name}.{artifact.descriptor_id}.ref.meta.json")
             _atomic_write(descriptor, artifact.model_dump_json().encode("utf-8"))
@@ -956,12 +987,46 @@ class FileArtifactStore:
             raise ArtifactPolicyError("artifact path changed during validation")
         return path
 
+    def _handle_path(self, handle):
+        if not re.fullmatch("art_[a-f0-9]{32}", handle):
+            raise ArtifactAccessDenied("unknown artifact")
+        path = next(
+            self.artifacts_dir.rglob("*." + handle[4:] + ".ref.meta.json"), None
+        )
+        if path is None:
+            raise ArtifactAccessDenied("unknown artifact")
+        return path
+
+    def resolve(self, artifact, *, context):
+        if isinstance(artifact, str):
+            artifact = ArtifactRef.model_validate_json(
+                _read_file_no_follow(self._handle_path(artifact))
+            )
+        return self._trusted_artifact(artifact)
+
+    @_store_operation
+    def mark_quarantined(self, artifact_id, *, reason, evidence_ref):
+        path = self._handle_path(artifact_id)
+        _atomic_write(
+            path.with_suffix(".quarantine.meta.json"),
+            json.dumps(dict(reason=reason, evidence_ref=evidence_ref)).encode(),
+        )
+
+    @_store_operation
+    def record_scan(self, artifact_id, scan_id):
+        _atomic_write(
+            self._handle_path(artifact_id).with_suffix(".scan.meta.json"),
+            json.dumps(dict(scan_id=scan_id)).encode(),
+        )
+
     def _trusted_artifact(self, artifact: ArtifactRef) -> ArtifactRef:
         path = self._local_path(artifact)
         if artifact.descriptor_id is not None:
             if not re.fullmatch(r"[0-9a-f]{32}", artifact.descriptor_id):
                 raise ArtifactPolicyError("invalid artifact descriptor identity")
             descriptor = path.with_name(f"{path.name}.{artifact.descriptor_id}.ref.meta.json")
+            if descriptor.with_suffix(".quarantine.meta.json").exists():
+                raise ArtifactAccessDenied("artifact is quarantined")
         else:
             descriptor = path.with_suffix(path.suffix + ".meta.json")
         try:

@@ -81,7 +81,7 @@ ActionLens turns these into explicit runtime protocols while keeping the host fr
 
 ## Status
 
-This repository contains the v1.5.6 stable protocol focused on multi-instance-safe governance, bounded production data paths, evidence-backed recovery, durable audit delivery, explicit artifact confidentiality, and low-intrusion durable-runtime bridges:
+This repository contains the v1.6.0 stable protocol focused on multi-instance-safe governance, bounded production data paths, evidence-backed recovery, durable audit delivery, explicit artifact confidentiality, and low-intrusion durable-runtime bridges:
 
 - `@lens.tool(...)` decorator for sync and async functions
 - `StructuredToolOutput` for model-visible results
@@ -241,8 +241,9 @@ provide a non-empty `metadata["run_id"]` when this quota is enabled and call
 With byte quotas enabled, `ArtifactPolicy.max_tracked_runs` defaults to 10,000.
 Set `budget_idle_ttl_sec` for automatic reclamation of idle artifact counters.
 For calls, set `BudgetPolicy.idle_ttl_sec` to opt into the same lifecycle.
-A run that resumes after the idle interval receives a fresh allowance. Choose a
-TTL longer than the longest legitimate pause or retain explicit resets.
+Pending approvals freeze idle expiry for unified budgets. Choose an idle
+interval longer than other workflow pauses, including the time between
+approval and execution. Local file counters have their own idle clock.
 
 For cross-worker call limits, rerun `actionlens migrate` on PostgreSQL to add the
 budget table and queue indexes. Use the same budget ID and limits on every replica.
@@ -255,8 +256,9 @@ budget = al.BudgetPolicy(
 lens = al.ActionLens(repository=repository, policies=[budget])
 ```
 
-The shared policy counts attempts, including denied attempts. Artifact byte
-accounting and file storage remain local. Use
+Built-in policies reserve before execution and settle successful calls. A denial
+does not consume a call. Use the [PostgreSQL catalog and object store](GOVERNANCE_CONTRACTS.md#multi-replica-setup)
+for shared artifact bytes and cross-worker reads. Use
 `lens.ticket_store.list(status="PENDING", limit=50, offset=0)` for a queue page.
 
 ## Media Metadata And Provenance
@@ -722,7 +724,7 @@ With `strict=False`, sink failures are isolated from business tools and counted.
 The [governance contracts and migration notes](GOVERNANCE_CONTRACTS.md) define
 argument validation, approval expiry, effect recovery, local budget scope,
 artifact identity, reliable delivery, and evidence verification. In particular,
-built-in budgets are local to an instance, exception evidence contains only
+in-memory budgets are local to an instance, exception evidence contains only
 classification by default, and a signature reference alone is unverified.
 
 Key boundaries:
@@ -749,6 +751,13 @@ ACTIONLENS_POSTGRES_DSN=postgresql://postgres@127.0.0.1:55432/postgres \
   python benchmarks/postgres.py --output postgres-query-plan.json
 ```
 
+
+## 1.6.0 shared governance and recovery
+
+Run `actionlens migrate` before starting workers with PostgreSQL schema 12.
+The [deployment notes](GOVERNANCE_CONTRACTS.md#multi-replica-setup) cover shared
+storage, idle expiry, the ticket sweeper, separate notification destinations
+and trusted identities. The default local setup still uses SQLite and files.
 
 ## 1.5.6 production changes
 
@@ -781,7 +790,9 @@ Text and byte streams use incremental UTF-8 decoding and bounded regex windows.
 `redact_then_store` stages only redacted bytes. Structured records are processed
 one at a time. Both input and output remain subject to `max_stream_bytes`.
 Unbounded patterns, anchors, assertions, zero-width matches, very wide patterns
-and custom redactors need the entire text. These fail closed above 256 KiB.
+and custom redactors without a streaming session need the entire text.
+These fail closed above 256 KiB. Supply a StreamingRedactor session that
+maintains state across chunks for large custom redactions.
 With an encryption provider, install `actionlens[secure-staging]` for generator
 output over 64 KiB. The spool uses an ephemeral AES-GCM key before the configured
 provider encrypts the final artifact. Raw storage preserves original bytes.

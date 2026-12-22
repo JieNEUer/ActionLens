@@ -6,6 +6,13 @@ from .artifacts import (
     MediaMetadataExtractor,
     StreamingEncryptionProvider,
 )
+from .artifacts.catalog import ArtifactCatalog, PostgresArtifactCatalog
+from .artifacts.objects import (
+    ArtifactBlobBackend,
+    LocalBlobBackend,
+    ObjectArtifactStore,
+    S3BlobBackend,
+)
 from .context import get_current_context
 from .contracts import verify_repository_contract, verify_sink_contract
 from .errors import (
@@ -22,6 +29,7 @@ from .evals import (
 )
 from .integrations.mcp import MCPGovernanceProxy, MCPToolDefinition
 from .integrations.remote import RemoteToolAdapter
+from .isolation import CancellationToken
 from .ledger import (
     MemoryApprovalTicketStore,
     MemoryLedger,
@@ -36,18 +44,33 @@ from .models import (
     ArtifactRef,
     ArtifactSourceRef,
     ConcurrencyPolicy,
+    DataFlowLabel,
+    DelegationPrincipal,
+    EgressScope,
     ErrorRecord,
     IdempotencyPolicy,
+    IntegrityLevel,
     MediaMetadata,
     OutputPolicy,
     RiskLevel,
+    RunFlowState,
     StructuredToolOutput,
+    SyncExecutionIsolation,
     ToolCallContext,
     ToolSpec,
     TrajectoryEvent,
 )
-from .outbox import OutboxDispatcher
+from .operations import (
+    ApprovalCallbackHandler,
+    AuthenticatedDecision,
+    ExpirySweeper,
+    GovernanceNotifier,
+    OperationsSink,
+    ReconciliationDispatchHook,
+)
+from .outbox import DeliveryLanePolicy, OutboxDispatcher
 from .policy import BudgetPolicy, PolicyChain
+from .quota import QuotaExceeded, QuotaReservation, UnifiedQuotaStore
 from .reconciliation import (
     ProviderReconciliationObservation,
     ProviderStatusLookup,
@@ -56,6 +79,7 @@ from .reconciliation import (
     SideEffectReconciler,
 )
 from .redaction import CompositeRedactor, KeyRedactor, RegexRedactor
+from .registry import PinStatus, PinVerification, ToolDefinitionRegistry
 from .remote import (
     CancelResult,
     RemoteJobRef,
@@ -71,10 +95,55 @@ from .repositories import (
 )
 from .repository import GovernanceRepository, RepositoryConflictError, StaleFenceError
 from .runtime import ActionLens
+from .security import (
+    EnforcementMode,
+    ExternalPolicyDecisionPoint,
+    ExternalPolicyVerdict,
+    FlowStateStore,
+    GovernanceProfile,
+    InspectionVerdict,
+    OutputInspector,
+)
+from .streaming import RedactionStreamSession, StreamingRedactor
 
-__version__ = "1.5.6"
+__version__ = "1.6.0"
 
 __all__ = [
+    "StreamingRedactor",
+    "RedactionStreamSession",
+    "ToolDefinitionRegistry",
+    "PinStatus",
+    "PinVerification",
+    "FlowStateStore",
+    "EnforcementMode",
+    "GovernanceProfile",
+    "ExternalPolicyDecisionPoint",
+    "ExternalPolicyVerdict",
+    "InspectionVerdict",
+    "OutputInspector",
+    "UnifiedQuotaStore",
+    "QuotaReservation",
+    "QuotaExceeded",
+    "ArtifactCatalog",
+    "PostgresArtifactCatalog",
+    "ObjectArtifactStore",
+    "S3BlobBackend",
+    "LocalBlobBackend",
+    "ArtifactBlobBackend",
+    "DeliveryLanePolicy",
+    "ExpirySweeper",
+    "ApprovalCallbackHandler",
+    "AuthenticatedDecision",
+    "GovernanceNotifier",
+    "ReconciliationDispatchHook",
+    "OperationsSink",
+    "CancellationToken",
+    "SyncExecutionIsolation",
+    "DelegationPrincipal",
+    "DataFlowLabel",
+    "IntegrityLevel",
+    "RunFlowState",
+    "EgressScope",
     "ActionLens",
     "ArtifactAccessDenied",
     "ArtifactAuthorizer",

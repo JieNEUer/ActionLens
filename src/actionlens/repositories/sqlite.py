@@ -13,6 +13,7 @@ from uuid import uuid4
 from actionlens.leases import Lease
 from actionlens.ledger.memory import LedgerRecord
 from actionlens.models import ApprovalTicket, OutboxRecord, RiskLevel, TrajectoryEvent
+from actionlens.outbox import destinations
 from actionlens.repository import BeginKind, StaleFenceError, approval_expiry_event
 
 
@@ -67,6 +68,11 @@ class SQLiteGovernanceRepository:
                  _iso(lease), _iso(now), _iso(now), _iso(now)),
             )
             if cursor.rowcount == 1:
+                if getattr(context, "principal", None):
+                    conn.execute(
+                        "UPDATE actionlens_governance_ledger SET principal=? WHERE key=?",
+                        (context.principal.model_dump_json(), key),
+                    )
                 record = self._ledger_conn(conn, key)
                 conn.commit()
                 return "created", record  # type: ignore[return-value]
@@ -101,6 +107,9 @@ class SQLiteGovernanceRepository:
                            SET status='UNCERTAIN', hit_count=hit_count+1, updated_at=? WHERE key=?""",
                         (_iso(now), key),
                     )
+                    from actionlens.repository import uncertain_event
+
+                    self._insert_outbox(conn, uncertain_event(record))
                     record = self._ledger_conn(conn, key)
                     conn.commit()
                     return "uncertain", record  # type: ignore[return-value]
@@ -134,6 +143,8 @@ class SQLiteGovernanceRepository:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now = _now()
+            # SQLite serializes takeover and renewal with BEGIN IMMEDIATE.
+            # The owner/fence tuple decides which writer won that race.
             for lease in leases:
                 cursor = conn.execute(
                     """UPDATE actionlens_governance_ledger SET heartbeat_at=?, lease_expires_at=?, updated_at=?
@@ -179,6 +190,11 @@ class SQLiteGovernanceRepository:
                     call_id=excluded.call_id, updated_at=excluded.updated_at""",
                 (key, *fields, ticket.call_id, ticket.ticket_id, args_hash, tool_schema_hash, _iso(now), _iso(now)),
             )
+            if getattr(context, "principal", None):
+                conn.execute(
+                    "UPDATE actionlens_governance_ledger SET principal=? WHERE key=?",
+                    (context.principal.model_dump_json(), key),
+                )
             self._insert_ticket(conn, ticket)
             self._insert_outbox(conn, event)
             record = self._ledger_conn(conn, key)
@@ -301,6 +317,27 @@ class SQLiteGovernanceRepository:
             rows = conn.execute(query, (*params, limit if limit is not None else -1, offset))
             return [_ticket_from_row(row) for row in rows]
 
+    def expire_due_tickets(self, limit=100):
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """SELECT t.* FROM actionlens_approval_tickets t
+                JOIN actionlens_governance_ledger l ON t.ticket_id=l.ticket_id
+                WHERE t.status IN ('PENDING','APPROVED') AND t.expires_at<=?
+                AND l.status IN ('APPROVAL_PENDING','APPROVED','FAILED_RETRYABLE','FAILED')
+                ORDER BY t.expires_at LIMIT ?""",
+                (_iso(_now()), limit),
+            ).fetchall()
+            for row in rows:
+                ticket = _ticket_from_row(row)
+                self._expire_ticket_conn(
+                    conn, ticket, self._ledger_conn(conn, ticket.idempotency_key)
+                )
+            conn.commit()
+            return len(rows)
+
     def expire_ticket(self, ticket_id: str, *, event: TrajectoryEvent | None = None) -> ApprovalTicket | None:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -319,7 +356,14 @@ class SQLiteGovernanceRepository:
         self._insert_outbox(conn, event or approval_expiry_event(ticket, record))
         return ticket.model_copy(update={"status": "EXPIRED"})
 
-    def claim_outbox(self, *, worker_id: str, limit: int = 100, claim_seconds: float = 30.0) -> list[OutboxRecord]:
+    def claim_outbox(
+        self,
+        *,
+        destination_id: str = "default",
+        worker_id: str,
+        limit: int = 100,
+        claim_seconds: float = 30.0,
+    ) -> list[OutboxRecord]:
         if limit <= 0:
             raise ValueError("limit must be positive")
         if claim_seconds <= 0:
@@ -329,9 +373,14 @@ class SQLiteGovernanceRepository:
             now = _now()
             claim_until = now + timedelta(seconds=claim_seconds)
             rows = conn.execute(
-                """SELECT delivery_id FROM actionlens_outbox WHERE delivered_at IS NULL
+                """SELECT delivery_id FROM actionlens_outbox q WHERE destination_id=? AND delivered_at IS NULL AND (q.partition_key IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM actionlens_outbox p WHERE p.destination_id=q.destination_id
+                       AND p.partition_key=q.partition_key AND p.delivered_at IS NULL
+                       AND p.terminated_at IS NULL AND p.dead_letter_at IS NULL
+                       AND (p.created_at,p.delivery_id)<(q.created_at,q.delivery_id)))
                    AND dead_letter_at IS NULL AND next_retry_at<=? AND (claim_expires_at IS NULL OR claim_expires_at<=?)
-                   ORDER BY created_at LIMIT ?""", (_iso(now), _iso(now), limit)
+                   ORDER BY created_at LIMIT ?""",
+                (destination_id, _iso(now), _iso(now), limit),
             ).fetchall()
             ids = [row["delivery_id"] for row in rows]
             for delivery_id in ids:
@@ -339,6 +388,17 @@ class SQLiteGovernanceRepository:
             result = [self._outbox_conn(conn, item) for item in ids]
             conn.commit()
             return [item for item in result if item is not None]
+
+    def renew_outbox(self, *, worker_id, claim_seconds):
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE actionlens_outbox SET claim_expires_at=? WHERE claimed_by=? AND claim_expires_at>?",
+                (
+                    _iso(_now() + timedelta(seconds=claim_seconds)),
+                    worker_id,
+                    _iso(_now()),
+                ),
+            ).rowcount
 
     def ack_outbox(self, delivery_id: str, *, worker_id: str) -> bool:
         with self._connect() as conn:
@@ -457,13 +517,28 @@ class SQLiteGovernanceRepository:
             return cursor.rowcount == 1
 
     def _insert_outbox(self, conn: sqlite3.Connection, event: TrajectoryEvent) -> None:
-        now = _now()
-        conn.execute(
-            """INSERT OR IGNORE INTO actionlens_outbox
-               (delivery_id, event_id, event_json, attempt, next_retry_at, created_at)
-               VALUES (?, ?, ?, 0, ?, ?)""",
-            (f"delivery-{uuid4().hex}", event.event_id, event.model_dump_json(exclude_none=True), _iso(now), _iso(now)),
-        )
+        now = _iso(_now())
+        for destination, identity, partition in destinations(self, event):
+            conn.execute(
+                """INSERT OR IGNORE INTO actionlens_outbox
+                (delivery_id,event_id,event_json,attempt,next_retry_at,created_at,destination_id,partition_key)
+                VALUES(?,?,?,0,?,?,?,?)""",
+                (
+                    f"delivery-{uuid4().hex}",
+                    identity,
+                    event.model_dump_json(exclude_none=True),
+                    now,
+                    now,
+                    destination,
+                    partition,
+                ),
+            )
+
+    def enqueue_event(self, event):
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._insert_outbox(conn, event)
+            conn.commit()
 
     def _insert_ticket(self, conn: sqlite3.Connection, ticket: ApprovalTicket) -> None:
         conn.execute(
@@ -595,7 +670,26 @@ class SQLiteGovernanceRepository:
             INSERT OR IGNORE INTO actionlens_schema_migrations(version,applied_at) VALUES (5, CURRENT_TIMESTAMP);
             INSERT OR IGNORE INTO actionlens_schema_migrations(version,applied_at) VALUES (10, CURRENT_TIMESTAMP);
             """)
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(actionlens_outbox)")}
+            if "principal" not in {
+                row["name"]
+                for row in conn.execute(
+                    "PRAGMA table_info(actionlens_governance_ledger)"
+                )
+            }:
+                conn.execute(
+                    "ALTER TABLE actionlens_governance_ledger ADD COLUMN principal TEXT"
+                )
+            columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(actionlens_outbox)")
+            }
+            if "destination_id" not in columns:
+                conn.execute(
+                    "ALTER TABLE actionlens_outbox ADD COLUMN destination_id TEXT NOT NULL DEFAULT 'default'"
+                )
+                conn.execute(
+                    "ALTER TABLE actionlens_outbox ADD COLUMN partition_key TEXT"
+                )
             if "dead_letter_at" not in columns:
                 conn.execute("ALTER TABLE actionlens_outbox ADD COLUMN dead_letter_at TEXT")
             if "terminated_at" not in columns:
@@ -626,15 +720,33 @@ def _record_scope(record: LedgerRecord) -> tuple[str, str, str | None]:
 def _ledger_from_row(row: sqlite3.Row) -> LedgerRecord:
     output = json.loads(row["output_json"]) if row["output_json"] else None
     return LedgerRecord(
-        key=row["key"], status=row["status"], call_id=row["call_id"],
-        created_at=datetime.fromisoformat(row["created_at"]), updated_at=datetime.fromisoformat(row["updated_at"]),
-        hit_count=row["hit_count"], output=output, ticket_id=row["ticket_id"], project=row["project"],
-        environment=row["environment"], tenant_id=row["tenant_id"], session_id=row["session_id"],
-        run_id=row["run_id"], tool_name=row["tool_name"], args_hash=row["args_hash"],
-        tool_schema_hash=row["tool_schema_hash"], owner_id=row["owner_id"],
-        lease_expires_at=datetime.fromisoformat(row["lease_expires_at"]) if row["lease_expires_at"] else None,
-        heartbeat_at=datetime.fromisoformat(row["heartbeat_at"]) if row["heartbeat_at"] else None,
-        attempt=row["attempt"], fencing_token=row["fencing_token"], last_error=row["last_error"],
+        principal=json.loads(row["principal"]) if row["principal"] else None,
+        key=row["key"],
+        status=row["status"],
+        call_id=row["call_id"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+        updated_at=datetime.fromisoformat(row["updated_at"]),
+        hit_count=row["hit_count"],
+        output=output,
+        ticket_id=row["ticket_id"],
+        project=row["project"],
+        environment=row["environment"],
+        tenant_id=row["tenant_id"],
+        session_id=row["session_id"],
+        run_id=row["run_id"],
+        tool_name=row["tool_name"],
+        args_hash=row["args_hash"],
+        tool_schema_hash=row["tool_schema_hash"],
+        owner_id=row["owner_id"],
+        lease_expires_at=datetime.fromisoformat(row["lease_expires_at"])
+        if row["lease_expires_at"]
+        else None,
+        heartbeat_at=datetime.fromisoformat(row["heartbeat_at"])
+        if row["heartbeat_at"]
+        else None,
+        attempt=row["attempt"],
+        fencing_token=row["fencing_token"],
+        last_error=row["last_error"],
     )
 
 
@@ -653,10 +765,23 @@ def _ticket_from_row(row: sqlite3.Row) -> ApprovalTicket:
 
 def _outbox_from_row(row: sqlite3.Row) -> OutboxRecord:
     return OutboxRecord(
-        delivery_id=row["delivery_id"], event=TrajectoryEvent.model_validate_json(row["event_json"]),
-        attempt=row["attempt"], next_retry_at=datetime.fromisoformat(row["next_retry_at"]),
-        last_error=row["last_error"], delivered_at=datetime.fromisoformat(row["delivered_at"]) if row["delivered_at"] else None,
-        claimed_by=row["claimed_by"], claim_expires_at=datetime.fromisoformat(row["claim_expires_at"]) if row["claim_expires_at"] else None,
-        dead_letter_at=datetime.fromisoformat(row["dead_letter_at"]) if row["dead_letter_at"] else None,
-        terminated_at=datetime.fromisoformat(row["terminated_at"]) if row["terminated_at"] else None,
+        destination_id=row["destination_id"],
+        delivery_id=row["delivery_id"],
+        event=TrajectoryEvent.model_validate_json(row["event_json"]),
+        attempt=row["attempt"],
+        next_retry_at=datetime.fromisoformat(row["next_retry_at"]),
+        last_error=row["last_error"],
+        delivered_at=datetime.fromisoformat(row["delivered_at"])
+        if row["delivered_at"]
+        else None,
+        claimed_by=row["claimed_by"],
+        claim_expires_at=datetime.fromisoformat(row["claim_expires_at"])
+        if row["claim_expires_at"]
+        else None,
+        dead_letter_at=datetime.fromisoformat(row["dead_letter_at"])
+        if row["dead_letter_at"]
+        else None,
+        terminated_at=datetime.fromisoformat(row["terminated_at"])
+        if row["terminated_at"]
+        else None,
     )

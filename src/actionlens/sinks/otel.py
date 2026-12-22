@@ -140,21 +140,23 @@ class OpenTelemetrySink:
             except Exception:
                 span.end()
                 raise
-            previous = None
+            finished = []
             with self._spans_lock:
                 if self._closed:
                     close_new_span = True
                 else:
                     close_new_span = False
                     previous = self._spans.pop(identity, None)
+                    if previous is not None:
+                        finished.append(previous)
                     self._started.pop(identity, None)
                     if len(self._spans) >= self._capacity:
                         oldest, _ = self._started.popitem(last=False)
-                        previous = self._spans.pop(oldest)
+                        finished.append(self._spans.pop(oldest))
                     self._spans[identity] = span
                     self._started[identity] = time.monotonic()
-            if previous is not None:
-                previous.end()
+            for old in finished:
+                old.end()
             if close_new_span:
                 span.end()
             return

@@ -97,9 +97,32 @@ def main() -> int:
                    SET claimed_by='query-plan', claim_expires_at=now() + interval '30 seconds'
                    FROM candidates WHERE outbox.delivery_id=candidates.delivery_id"""
             ).fetchone()[0]
+            connection.execute(
+                """INSERT INTO actionlens_approval_tickets
+                   (ticket_id,call_id,tool_name,safe_args_json,risk,reason,status,
+                    requested_at,expires_at,metadata_json)
+                   SELECT %s || item, 'test', 'test', '{}', 'READ', 'test', 'PENDING',
+                          now()-interval '1 day', now()-interval '1 hour', '{}'
+                   FROM generate_series(1, 100000) AS item""", (prefix,)
+            )
+            connection.execute("ANALYZE actionlens_approval_tickets")
+            with connection.transaction():
+                # Concurrent row locks must not block the read-only page.
+                connection.execute("""SELECT ticket_id FROM actionlens_approval_tickets
+                    ORDER BY requested_at,ticket_id LIMIT 20 FOR UPDATE""")
+                if len(repository.list_tickets(limit=20)) != 20:
+                    raise RuntimeError("approval page incomplete")
+            page_plan = connection.execute("""EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON)
+                SELECT * FROM actionlens_approval_tickets
+                ORDER BY requested_at,ticket_id LIMIT 20""").fetchone()[0]
+            if "idx_al_ticket_page" not in _index_nodes(page_plan):
+                raise RuntimeError("ticket page did not use the bounded index")
             version = connection.execute("SHOW server_version").fetchone()[0]
     finally:
         with psycopg.connect(dsn, autocommit=True) as connection:
+            connection.execute(
+                "DELETE FROM actionlens_approval_tickets WHERE ticket_id LIKE %s", (f"{prefix}%",)
+            )
             connection.execute(
                 "DELETE FROM actionlens_outbox WHERE delivery_id LIKE %s", (f"{prefix}%",)
             )
@@ -117,6 +140,7 @@ def main() -> int:
         },
         "index_nodes": index_nodes,
         "plan": plan,
+        "ticket_page_plan": page_plan,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

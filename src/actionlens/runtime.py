@@ -24,6 +24,8 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
+from .accounting import Accounting
+from .approvals import ApprovalCoordinator
 from .artifacts import ArtifactPolicyError, FileArtifactStore, MediaMetadataExtractor
 from .context import SessionContext, get_current_context, make_generated_context
 from .errors import (
@@ -34,30 +36,36 @@ from .errors import (
     recovery_hint,
 )
 from .identity import IDENTITY_VERSION
+from .isolation import CancellationToken, current_token
 from .leases import Lease, LeaseCoordinator, LeaseHandle
 from .ledger import (
     SQLiteApprovalTicketStore,
     SQLiteLedger,
 )
 from .models import (
-    ApprovalResolution,
     ApprovalTicket,
     ArtifactPolicy,
     ArtifactRef,
     ConcurrencyPolicy,
+    DataFlowLabel,
+    DelegationPrincipal,
+    EgressScope,
     ErrorRecord,
     IdempotencyPolicy,
     OutputPolicy,
     PolicyDecision,
     RiskLevel,
     StructuredToolOutput,
+    SyncExecutionIsolation,
     ToolCallContext,
     ToolSpec,
     TrajectoryEvent,
 )
+from .navigation import require_projection, search, visible
 from .outbox import OutboxDispatcher
 from .policy import BudgetPolicy, Policy, PolicyChain
 from .projection import json_value
+from .quota import QuotaExceeded
 from .reconciliation import ReconciliationResult, SideEffectReconciler
 from .redaction import Redactor, redact_value
 from .repositories import SQLiteGovernanceRepository
@@ -65,6 +73,21 @@ from .repository import (
     RepositoryLedgerView,
     RepositoryTicketView,
     canonical_operation_hash,
+)
+from .security import (
+    EnforcementMode,
+    GovernanceProfile,
+    MemoryFlowStore,
+    check_baseline,
+    evaluate_pdp,
+)
+from .shaping import (
+    OutputShaping,
+    _json_bytes,
+    _StreamedArtifact,
+    _StreamedArtifactFailure,
+    _top_level_item_count,
+    _truncate_utf8,
 )
 from .sinks import JsonlSink
 from .streaming import StreamCollector as _StreamCollector
@@ -78,7 +101,7 @@ _INVOCATION_METADATA = {
 }
 
 
-class ActionLens:
+class ActionLens(ApprovalCoordinator):
     def __init__(
         self,
         *,
@@ -95,7 +118,18 @@ class ActionLens:
         repository: Any | None = None,
         policies: list[Policy] | None = None,
         redactor: Redactor | None = None,
-        approval_resolver: Callable[[ApprovalTicket, ToolCallContext], Any] | None = None,
+        approval_resolver: Callable[[ApprovalTicket, ToolCallContext], Any]
+        | None = None,
+        delivery_lanes=None,
+        streaming_redactor=None,
+        flow_store=None,
+        pdp=None,
+        enforcement_mode: EnforcementMode | str = EnforcementMode.ENFORCE,
+        pdp_timeout_ms: int = 500,
+        pdp_read_fail_open: bool = False,
+        output_inspector=None,
+        principal_verifier=None,
+        profile: GovernanceProfile | str = GovernanceProfile.LOCAL_DEV,
         sync_max_workers: int = 8,
         ticket_cache_max_entries: int = 10_000,
     ) -> None:
@@ -104,6 +138,26 @@ class ActionLens:
         if ticket_cache_max_entries <= 0:
             raise ValueError("ticket_cache_max_entries must be positive")
         self.project = project
+        self.profile = GovernanceProfile(profile)
+        self.streaming_redactor = streaming_redactor
+        self.output_inspector = output_inspector
+        self.principal_verifier = principal_verifier
+        self.pdp = pdp
+        self.enforcement_mode = EnforcementMode(enforcement_mode)
+        if pdp_timeout_ms <= 0:
+            raise ValueError("pdp_timeout_ms must be positive")
+        self.pdp_timeout_ms = pdp_timeout_ms
+        self.pdp_read_fail_open = pdp_read_fail_open
+        self._pools = {}
+        self.leaked_worker_slots = 0
+        if self.profile != GovernanceProfile.LOCAL_DEV and artifact_policy is None:
+            artifact_policy = ArtifactPolicy(raw_mode="redact_then_store")
+        if ledger is not None or ticket_store is not None:
+            warnings.warn(
+                "Legacy ledger/ticket_store is deprecated. Supply repository instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.storage_dir = Path(storage_dir)
         if artifact_store is not None and media_metadata_extractor is not None:
             raise ValueError(
@@ -130,8 +184,31 @@ class ActionLens:
             self.ledger = ledger or SQLiteLedger(default_db)
             self.ticket_store = ticket_store or SQLiteApprovalTicketStore(default_db)
             self.outbox_dispatcher = None
+        self.delivery_workers = []
+        if delivery_lanes:
+            from .outbox import DeliveryLanePolicy
+
+            if not self.repository:
+                raise ValueError("delivery lanes require a repository")
+            policies_by_id = {p.destination_id: p for p in delivery_lanes}
+            if (
+                len(policies_by_id) != len(delivery_lanes)
+                or "default" in policies_by_id
+            ):
+                raise ValueError("duplicate or reserved destination")
+            self.repository.delivery_lanes = [DeliveryLanePolicy(), *delivery_lanes]
+            for lane, target in delivery_lanes.items():
+                worker = OutboxDispatcher(self.repository, target, lane=lane)
+                worker.start(interval_seconds=0.05)
+                self.delivery_workers.append(worker)
         self._leases = LeaseCoordinator(self.repository)
         self.policy_chain = PolicyChain(policies)
+        self.accounting = Accounting(self.policy_chain.policies)
+        self.flow_store = flow_store or (
+            self.repository
+            if hasattr(self.repository, "merge_label")
+            else MemoryFlowStore()
+        )
         self.redactor = redactor
         self.approval_resolver = approval_resolver
         self._sequence = 0
@@ -158,6 +235,7 @@ class ActionLens:
         session_id: str,
         run_id: str | None = None,
         actor_id: str | None = None,
+        principal: DelegationPrincipal | None = None,
         authorization_fingerprint: str | None = None,
         environment: str = "default",
         tenant_id: str | None = None,
@@ -173,6 +251,7 @@ class ActionLens:
             call_id=f"call-{uuid4().hex}",
             tool_name="",
             actor_id=actor_id,
+            principal=principal,
             authorization_fingerprint=authorization_fingerprint,
             framework=framework,
             context_source="contextvar",
@@ -191,7 +270,9 @@ class ActionLens:
         if not isinstance(run_id, str) or not run_id.strip():
             raise ValueError("run_id must be a non-empty string")
         run_id = run_id.strip()
-        if context is None:
+        if context is None and getattr(self.artifact_store, "distributed", False):
+            self.artifact_store.reset_run(run_id, metadata={"project": self.project})
+        elif context is None:
             self.artifact_store.reset_run(run_id)
         else:
             self.artifact_store.reset_run(run_id, metadata=self._budget_scope_metadata(context))
@@ -213,10 +294,20 @@ class ActionLens:
             "atomic_governance": self.repository is not None,
             "distributed_lease": self.repository is not None,
             "durable_outbox": self.outbox_dispatcher is not None,
-            "call_budget_scope": "mixed" if len(scopes) > 1 else next(iter(scopes), "local_instance"),
-            "artifact_budget_scope": "local_instance",
+            "call_budget_scope": "mixed"
+            if len(scopes) > 1
+            else next(iter(scopes), "local_instance"),
+            "artifact_budget_scope": "distributed"
+            if getattr(self.artifact_store, "distributed", False)
+            else "local_instance",
             "batch_resume_owner": "host",
         }
+
+    def declare_input(self, label: DataFlowLabel, *, context=None):
+        ctx = context or get_current_context()
+        if not ctx:
+            raise ValueError("run context required")
+        return self.flow_store.merge_label(ctx, label)
 
     def child_context(
         self,
@@ -241,6 +332,7 @@ class ActionLens:
             update={
                 "call_id": call_id or f"call-{uuid4().hex}",
                 "parent_call_id": base.call_id,
+                "flow_label": self.flow_store.get_state(base).join(base.flow_label),
                 "tool_name": tool_name,
                 "context_source": "explicit",
                 "metadata": {**base.metadata, **(metadata or {})},
@@ -273,10 +365,17 @@ class ActionLens:
         risk: RiskLevel | str = RiskLevel.READ,
         idempotency: IdempotencyPolicy | str = IdempotencyPolicy.OFF,
         idempotency_key_param: str = "idempotency_key",
-        idempotency_key_fn: Callable[[dict[str, Any], ToolCallContext], str] | None = None,
+        idempotency_key_fn: Callable[[dict[str, Any], ToolCallContext], str]
+        | None = None,
         hash_ignore_keys: list[str] | None = None,
         timeout_sec: float | None = None,
         run_sync_in_thread: bool = False,
+        isolation: SyncExecutionIsolation | None = None,
+        output_label: DataFlowLabel | None = None,
+        egress_scope: EgressScope | str = EgressScope.NONE,
+        required_scopes: frozenset[str] = frozenset(),
+        audience: str | None = None,
+        cost_micros: int = 0,
         cache_ttl_sec: float = 300.0,
         cache_scope_fn: Callable[[dict[str, Any], ToolCallContext], str] | None = None,
         max_bytes: int | None = None,
@@ -303,7 +402,13 @@ class ActionLens:
                 idempotency_key_fn=idempotency_key_fn,
                 hash_ignore_keys=hash_ignore_keys or [],
                 timeout_sec=timeout_sec,
-                run_sync_in_thread=run_sync_in_thread,
+                run_sync_in_thread=run_sync_in_thread or isolation is not None,
+                isolation=isolation,
+                output_label=output_label or DataFlowLabel(),
+                egress_scope=egress_scope,
+                required_scopes=required_scopes,
+                audience=audience,
+                cost_micros=cost_micros,
                 cache_ttl_sec=cache_ttl_sec,
                 cache_scope_fn=cache_scope_fn,
                 concurrency=ConcurrencyPolicy(concurrency),
@@ -321,8 +426,16 @@ class ActionLens:
         return decorate
 
     def wrap(self, func: Callable[..., Any], *, spec: ToolSpec) -> Callable[..., Any]:
-        if spec.name in self._runtimes:
+        current = self._runtimes.get(spec.name)
+        if (
+            current is not None
+            and getattr(func, "_actionlens_replaces", None) is not current
+        ):
             raise ValueError(f"a tool named {spec.name!r} is already registered")
+        if current is not None:
+            # A refreshed MCP definition may replace only this proxy's own wrapper.
+            # Do not retain a chain of superseded runtimes.
+            del func._actionlens_replaces
         if (
             spec.run_sync_in_thread
             and spec.timeout_sec is not None
@@ -349,217 +462,6 @@ class ActionLens:
         from .integrations.remote import RemoteToolAdapter
 
         return RemoteToolAdapter(self, runner, **kwargs).as_callable()
-
-    def approve(
-        self,
-        *,
-        ticket_id: str | None = None,
-        key: str | None = None,
-        approved_by: str | None = None,
-        decision_note: str | None = None,
-        modified_args: dict[str, Any] | None = None,
-    ) -> bool:
-        if ticket_id is None and key is not None:
-            record = self.ledger.get(key)
-            if record is not None and record.ticket_id:
-                ticket_id = record.ticket_id
-        if ticket_id is not None:
-            current = self.ticket_store.get(ticket_id)
-            if current is None:
-                return False
-            if current.status == "EXPIRED":
-                if self.repository is not None:
-                    event = self._make_ticket_event(current, "approval.expired")
-                    self.repository.expire_ticket(ticket_id, event=event)
-                    self.dispatch_outbox()
-                elif current.idempotency_key:
-                    self.ledger.fail(current.idempotency_key)
-                    self._emit_ticket_event(current, "approval.expired")
-                return False
-            if current.status != "PENDING":
-                return False
-            self._validate_approval_args(current, modified_args)
-            runtime = self._runtimes.get(current.tool_name)
-            ticket_context = self._context_from_ticket(current)
-            safe_note = redact_value(
-                decision_note,
-                patterns=[r"sk-[A-Za-z0-9_-]+", r"(?i)bearer\s+\S+"],
-            )
-            if runtime is not None:
-                safe_note = runtime.redact(safe_note, ticket_context)
-            if self.repository is not None:
-                proposed = current.model_copy(update={
-                    "status": "APPROVED", "approved_by": approved_by,
-                    "decision_note": safe_note, "modified_args": modified_args,
-                    "approved_at": datetime.now(timezone.utc),
-                })
-                event = self._make_ticket_event(proposed, "approval.approved")
-                ticket = self.repository.decide_approval(
-                    ticket_id, status="APPROVED", approved_by=approved_by,
-                    decision_note=safe_note, modified_args=modified_args, event=event,
-                )
-                if ticket is None:
-                    return False
-                self.dispatch_outbox()
-                return True
-            ticket = self.ticket_store.approve(
-                ticket_id,
-                approved_by=approved_by,
-                decision_note=safe_note,
-                modified_args=modified_args,
-            )
-            if ticket is not None and ticket.status != "APPROVED":
-                return False
-            key = ticket.idempotency_key if ticket is not None else self._ticket_key(ticket_id)
-        if key is None:
-            return False
-        approved = self.ledger.approve(key) is not None
-        if approved and ticket_id is not None and ticket is not None:
-            self._emit_ticket_event(ticket, "approval.approved")
-        return approved
-
-    def deny(
-        self, *, ticket_id: str, decision_note: str | None = None
-    ) -> bool:
-        current = self.ticket_store.get(ticket_id)
-        if current is None or current.status != "PENDING":
-            return False
-        runtime = self._runtimes.get(current.tool_name)
-        context = self._context_from_ticket(current)
-        safe_note = redact_value(
-            decision_note,
-            patterns=[r"sk-[A-Za-z0-9_-]+", r"(?i)bearer\s+\S+"],
-        )
-        if runtime is not None:
-            safe_note = runtime.redact(safe_note, context)
-        if self.repository is not None:
-            proposed = current.model_copy(
-                update={"status": "DENIED", "decision_note": safe_note}
-            )
-            event = self._make_ticket_event(proposed, "approval.denied")
-            ticket = self.repository.decide_approval(
-                ticket_id, status="DENIED", approved_by=None,
-                decision_note=safe_note, modified_args=None, event=event,
-            )
-            if ticket is None:
-                return False
-            self.dispatch_outbox()
-            return True
-        ticket = self.ticket_store.deny(ticket_id, decision_note=safe_note)
-        if ticket is None or ticket.status != "DENIED":
-            return False
-        if ticket.idempotency_key:
-            self.ledger.fail(ticket.idempotency_key)
-        self._emit_ticket_event(ticket, "approval.denied")
-        return True
-
-    def get_ticket(self, ticket_id: str) -> ApprovalTicket | None:
-        return self.ticket_store.get(ticket_id)
-
-    def tickets(self, *, status: str | None = None) -> list[ApprovalTicket]:
-        return self.ticket_store.list(status=status)
-
-    def _resolve_sync_approval(
-        self, ticket: ApprovalTicket, context: ToolCallContext
-    ) -> ApprovalResolution:
-        resolver = self.approval_resolver
-        if resolver is None:
-            return ApprovalResolution(action="PENDING")
-        try:
-            raw_resolution = resolver(ticket, context)
-            if inspect.isawaitable(raw_resolution):
-                raise TypeError("approval_resolver must be synchronous")
-            if raw_resolution is None:
-                resolution = ApprovalResolution(action="PENDING")
-            elif isinstance(raw_resolution, bool):
-                resolution = ApprovalResolution(
-                    action="APPROVE" if raw_resolution else "DENY"
-                )
-            else:
-                resolution = ApprovalResolution.model_validate(raw_resolution)
-        except Exception as exc:  # noqa: BLE001 - an approval failure must fail closed.
-            self._emit(
-                context=context,
-                event_type="approval.resolver_failed",
-                phase="PRE_FLIGHT",
-                metadata={"resolver_error_type": type(exc).__name__},
-            )
-            return ApprovalResolution(action="PENDING")
-
-        if resolution.action == "APPROVE":
-            try:
-                approved = self.approve(
-                    ticket_id=ticket.ticket_id,
-                    approved_by=resolution.approved_by,
-                    decision_note=resolution.decision_note,
-                    modified_args=resolution.modified_args,
-                )
-            except Exception as exc:  # noqa: BLE001 - invalid resolver output stays pending.
-                self._emit(
-                    context=context,
-                    event_type="approval.resolver_failed",
-                    phase="PRE_FLIGHT",
-                    metadata={"resolver_error_type": type(exc).__name__},
-                )
-                return ApprovalResolution(action="PENDING")
-            return resolution if approved else ApprovalResolution(action="PENDING")
-        if resolution.action == "DENY":
-            denied = self.deny(
-                ticket_id=ticket.ticket_id,
-                decision_note=resolution.decision_note,
-            )
-            return resolution if denied else ApprovalResolution(action="PENDING")
-        return resolution
-
-    def _validate_approval_args(
-        self, ticket: ApprovalTicket, modified_args: dict[str, Any] | None
-    ) -> None:
-        if modified_args is None:
-            return
-        runtime = self._runtimes.get(ticket.tool_name)
-        if runtime is not None:
-            runtime.validate_modified_args(modified_args)
-            return
-        allowed = set(ticket.metadata.get("allowed_args", ticket.safe_args))
-        unknown = set(modified_args) - allowed
-        if unknown:
-            raise ValueError(
-                f"modified_args contains unknown parameters: {', '.join(sorted(unknown))}"
-            )
-
-    def _emit_ticket_event(self, ticket: ApprovalTicket, event_type: str) -> None:
-        self._deliver_event(self._make_ticket_event(ticket, event_type))
-
-    def _make_ticket_event(
-        self, ticket: ApprovalTicket, event_type: str
-    ) -> TrajectoryEvent:
-        context = self._context_from_ticket(ticket)
-        metadata = {
-            "ticket_id": ticket.ticket_id,
-            "status": ticket.status,
-            "approved_by": ticket.approved_by,
-            "decision_note": ticket.decision_note,
-        }
-        runtime = self._runtimes.get(ticket.tool_name)
-        if runtime is not None:
-            metadata = runtime.redact(metadata, context)
-        else:
-            metadata = redact_value(
-                metadata,
-                keys=["password", "token", "secret", "authorization"],
-            )
-        return self._make_event(
-            context=context,
-            event_type=event_type,
-            phase="PRE_FLIGHT",
-            metadata=metadata,
-        )
-
-    def _context_from_ticket(self, ticket: ApprovalTicket) -> ToolCallContext:
-        try:
-            return ToolCallContext.model_validate(ticket.metadata.get("context", {}))
-        except (ValidationError, TypeError):
-            return make_generated_context(self.project, ticket.tool_name)
 
     def invoke_many(
         self,
@@ -620,18 +522,37 @@ class ActionLens:
         )
         return result
 
+    def _resolve_artifact(self, artifact, ctx):
+        resolve = getattr(self.artifact_store, "resolve", None)
+        return (
+            resolve(artifact, context=ctx.model_dump(mode="json"))
+            if resolve
+            else artifact
+        )
+
+    def _inherit(self, ref, ctx):
+        self.flow_store.merge_label(ctx, ref.label, artifact_id=ref.artifact_id)
+
+    def mark_quarantined(self, artifact_id, *, reason, evidence_ref):
+        getattr(self.artifact_store, "catalog", self.artifact_store).mark_quarantined(
+            artifact_id, reason=reason, evidence_ref=evidence_ref
+        )
+
     def read_artifact(
-        self, artifact: ArtifactRef, *, context: ToolCallContext | None = None
+        self, artifact: ArtifactRef | str, *, context: ToolCallContext | None = None
     ) -> bytes:
         event_context = context or get_current_context() or make_generated_context(
             self.project, "artifact.read"
         )
         status = "ok"
+        artifact = self._resolve_artifact(artifact, event_context)
         try:
-            return self.artifact_store.read(
-                artifact,
-                context=event_context.model_dump(mode="json"),
+            ref = artifact
+            data = self.artifact_store.read(
+                ref, context=event_context.model_dump(mode="json")
             )
+            self._inherit(ref, event_context)
+            return data
         except Exception as exc:
             status = type(exc).__name__
             raise
@@ -646,7 +567,7 @@ class ActionLens:
 
     def read_artifact_page(
         self,
-        artifact: ArtifactRef,
+        artifact: ArtifactRef | str,
         *,
         offset: int = 0,
         limit: int = 4096,
@@ -661,19 +582,32 @@ class ActionLens:
         )
         status = "ok"
         payload = b""
+        artifact = self._resolve_artifact(artifact, event_context)
         try:
+            require_projection(artifact)
             payload = self.artifact_store.read_range(
                 artifact,
                 offset=offset,
                 limit=limit,
                 context=event_context.model_dump(mode="json"),
             )
+            self._inherit(artifact, event_context)
             return {
                 "offset": offset,
                 "next_offset": offset + len(payload),
                 "bytes": len(payload),
-                "eof": len(payload) < limit,
-                "content": payload.decode("utf-8", errors="replace"),
+                "eof": offset + len(payload)
+                >= int(
+                    artifact.confidentiality.get(
+                        "plaintext_size_bytes", artifact.size_bytes
+                    )
+                ),
+                "content": visible(
+                    self,
+                    artifact,
+                    event_context,
+                    payload.decode("utf-8", errors="replace"),
+                ),
             }
         except Exception as exc:
             status = type(exc).__name__
@@ -695,54 +629,38 @@ class ActionLens:
 
     def grep_artifact(
         self,
-        artifact: ArtifactRef,
+        artifact: ArtifactRef | str,
         needle: str,
         *,
         offset: int = 0,
         scan_bytes: int = 16 * 1024,
         max_matches: int = 20,
+        cursor: str | None = None,
         context: ToolCallContext | None = None,
     ) -> dict[str, Any]:
-        """Search one bounded artifact window using a literal, non-ReDoS query."""
-
-        if not needle:
-            raise ValueError("needle must not be empty")
-        if max_matches <= 0:
-            raise ValueError("max_matches must be positive")
-        page = self.read_artifact_page(
-            artifact,
-            offset=offset,
-            limit=scan_bytes,
-            context=context,
+        ctx = (
+            context
+            or get_current_context()
+            or make_generated_context(self.project, "artifact.grep")
         )
-        content = str(page["content"])
-        matches: list[dict[str, Any]] = []
-        search_from = 0
-        while len(matches) < max_matches:
-            index = content.find(needle, search_from)
-            if index < 0:
-                break
-            line_start = content.rfind("\n", 0, index) + 1
-            line_end = content.find("\n", index)
-            if line_end < 0:
-                line_end = len(content)
-            line = content[line_start:line_end]
-            matches.append(
-                {
-                    "offset": offset + len(content[:index].encode("utf-8")),
-                    "line": redact_value(
-                        line,
-                        patterns=[r"sk-[A-Za-z0-9_-]+", r"(?i)bearer\s+\S+"],
-                    ),
-                }
-            )
-            search_from = index + len(needle)
-        return {
-            **page,
-            "needle": needle,
-            "matches": matches,
-            "matches_truncated": len(matches) == max_matches,
-        }
+        ref = self._resolve_artifact(artifact, ctx)
+        page = search(
+            self,
+            ref,
+            ctx,
+            needle,
+            int(cursor) if cursor is not None else offset,
+            scan_bytes,
+            max_matches,
+        )
+        self._inherit(ref, ctx)
+        self._emit(
+            context=ctx,
+            event_type="artifact.accessed",
+            phase="POST_FLIGHT",
+            metadata={"sha256": ref.sha256, "scanned_bytes": page["scanned_bytes"]},
+        )
+        return page
 
     def artifact_navigation_tools(self) -> dict[str, Callable[..., Any]]:
         """Return governed read/grep tools that let agents navigate artifacts safely."""
@@ -807,6 +725,7 @@ class ActionLens:
             call_id=record.call_id,
             tool_name=record.tool_name,
             actor_id=actor_id,
+            principal=record.principal,
             context_source="explicit",
         )
         runtime = self._runtimes.get(record.tool_name)
@@ -922,6 +841,7 @@ class ActionLens:
             environment=context.environment,
             tenant_id=context.tenant_id,
             actor_id=context.actor_id,
+            principal=context.principal,
             framework=context.framework,
             attempt=context.attempt,
             session_id=context.session_id,
@@ -980,12 +900,70 @@ class ActionLens:
             executor.shutdown(wait=False, cancel_futures=True)
         if self.outbox_dispatcher is not None:
             self.outbox_dispatcher.stop()
+        for worker in self.delivery_workers:
+            worker.stop()
+        self.accounting.close()
+        for executor, _, _ in self._pools.values():
+            executor.shutdown(wait=False, cancel_futures=True)
         self._leases.close()
         self.sink.close()
         if self._owns_repository and self.repository is not None:
             close_repository = getattr(self.repository, "close", None)
             if close_repository is not None:
                 close_repository()
+
+    def _submit_isolated(self, name, workers, func, *args, **kwargs):
+        with self._executor_lock:
+            if self._closed:
+                raise RuntimeError("ActionLens is closed")
+            if name not in self._pools:
+                self._pools[name] = (
+                    concurrent.futures.ThreadPoolExecutor(
+                        max_workers=workers, thread_name_prefix="actionlens-" + name
+                    ),
+                    threading.BoundedSemaphore(workers),
+                    workers,
+                )
+            pool, slots, configured = self._pools[name]
+        if configured != workers:
+            raise ValueError("inconsistent pool capacity")
+        if not slots.acquire(blocking=False):
+            raise WorkerCapacityExceeded("Isolation pool is full")
+        try:
+            future = pool.submit(contextvars.copy_context().run, func, *args, **kwargs)
+        except BaseException:
+            slots.release()
+            raise
+        future.add_done_callback(lambda _: slots.release())
+        return future
+
+    def _watch_worker(self, future, isolation):
+        counted = False
+
+        def warn():
+            nonlocal counted
+            with self._executor_lock:
+                if future.done():
+                    return
+                self.leaked_worker_slots += 1
+                counted = True
+            warnings.warn(
+                f"leaked_worker_slots in {isolation.pool_name}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        timer = threading.Timer(isolation.leak_warning_after_sec, warn)
+        timer.daemon = True
+
+        def complete(_):
+            timer.cancel()
+            with self._executor_lock:
+                if counted:
+                    self.leaked_worker_slots -= 1
+
+        future.add_done_callback(complete)
+        timer.start()
 
     def _submit_sync_timeout(self, func, *args):
         # An expired Future may still own a real thread. Release admission
@@ -1046,7 +1024,7 @@ class _IdempotencyKeyError(ValueError):
         self.taxonomy = taxonomy
 
 
-class ToolRuntime:
+class ToolRuntime(OutputShaping):
     def __init__(self, lens: ActionLens, func: Callable[..., Any], spec: ToolSpec):
         self.lens = lens
         self.func = func
@@ -1313,14 +1291,16 @@ class ToolRuntime:
             deep=True,
             update={
                 "project": base.project or self.lens.project,
+                "actual_cost_micros": None,
                 "call_id": call_id,
                 "tool_name": self.spec.name,
                 "context_source": source,
                 "metadata": {
-                    key: copy.deepcopy(value) for key, value in base.metadata.items()
+                    key: copy.deepcopy(value)
+                    for key, value in base.metadata.items()
                     if key not in _INVOCATION_METADATA
                 },
-            }
+            },
         )
 
     def _activate_call(self, context: ToolCallContext):
@@ -1331,62 +1311,100 @@ class ToolRuntime:
         context, bound, early = self._prepare(args, kwargs)
         if early is not None or bound is None:
             return early  # type: ignore[return-value]
+        background = None
         try:
-            preflight = self._preflight(context, bound)
-        except Exception as exc:  # governance failed before business execution
-            return self._governance_failure(context, exc, after_execution=False)
-        if preflight is not None:
-            self._record_preflight_result(context, preflight)
-            return preflight
-        started = datetime.now(timezone.utc)
-        try:
-            heartbeat = self._start_lease_heartbeat(context)
-        except Exception as exc:
-            return self._governance_failure(context, exc, after_execution=False)
-        execution_error: Exception | None = None
-        result: Any = None
-        try:
-            with self._activate_call(context):
-                original_args = self._original_args(bound, context)
-                original_kwargs = self._original_kwargs(bound, context)
-                if self.spec.timeout_sec is not None and self.spec.run_sync_in_thread:
-                    future = self.lens._submit_sync_timeout(
-                        self._call_sync_and_collect_stream,
-                        context,
-                        original_args,
-                        original_kwargs,
-                    )
-                    try:
-                        result = future.result(timeout=self.spec.timeout_sec)
-                    except concurrent.futures.TimeoutError:
-                        context.metadata["actionlens_background_execution_may_continue"] = (
-                            not future.cancel()
-                        )
-                        raise
-                else:
-                    result = self.func(*original_args, **original_kwargs)
-                if inspect.isgenerator(result):
-                    result = self._collect_stream_sync(context, result)
-        except Exception as exc:  # noqa: BLE001 - mapped into tool protocol.
-            execution_error = exc
-        finally:
-            if heartbeat is not None:
-                heartbeat.stop()
-        if execution_error is not None:
             try:
-                return self._handle_exception(context, execution_error)
-            except Exception as governance_exc:
-                return self._governance_failure(context, governance_exc, after_execution=True)
-        if heartbeat is not None and heartbeat.failed:
-            return self._governance_failure(
-                context,
-                heartbeat.failure or RuntimeError("lease heartbeat lost ownership"),
-                after_execution=True,
-            )
-        try:
-            return self._handle_success(context, result, started)
-        except Exception as exc:  # business result exists but durable commit did not complete
-            return self._governance_failure(context, exc, after_execution=True)
+                preflight = self._preflight(context, bound)
+            except Exception as exc:  # governance failed before business execution
+                return self._governance_failure(context, exc, after_execution=False)
+            if preflight is not None:
+                self._record_preflight_result(context, preflight)
+                return preflight
+            started = datetime.now(timezone.utc)
+            try:
+                heartbeat = self._start_lease_heartbeat(context)
+            except Exception as exc:
+                return self._governance_failure(context, exc, after_execution=False)
+            execution_error: Exception | None = None
+            result: Any = None
+            try:
+                with self._activate_call(context):
+                    original_args = self._original_args(bound, context)
+                    original_kwargs = self._original_kwargs(bound, context)
+                    if (
+                        self.spec.isolation
+                        or self.spec.timeout_sec is not None
+                        and self.spec.run_sync_in_thread
+                    ):
+                        token = CancellationToken()
+                        marker = current_token.set(token)
+                        try:
+                            isolation = self.spec.isolation
+                            submit = (
+                                self.lens._submit_sync_timeout
+                                if not isolation
+                                else functools.partial(
+                                    self.lens._submit_isolated,
+                                    "tool-" + isolation.pool_name,
+                                    isolation.max_workers,
+                                )
+                            )
+                            future = submit(
+                                self._call_sync_and_collect_stream,
+                                context,
+                                original_args,
+                                original_kwargs,
+                            )
+                        finally:
+                            current_token.reset(marker)
+                        try:
+                            result = future.result(timeout=self.spec.timeout_sec)
+                        except concurrent.futures.TimeoutError:
+                            token.cancel()
+                            if not future.done():
+                                background = future
+                                self.lens._watch_worker(
+                                    future, isolation or SyncExecutionIsolation()
+                                )
+                            context.metadata[
+                                "actionlens_background_execution_may_continue"
+                            ] = not future.cancel()
+                            raise
+                    else:
+                        result = self.func(*original_args, **original_kwargs)
+                    if inspect.isgenerator(result):
+                        result = self._collect_stream_sync(context, result)
+            except Exception as exc:  # noqa: BLE001 - mapped into tool protocol.
+                execution_error = exc
+            finally:
+                if heartbeat is not None:
+                    heartbeat.stop()
+            if execution_error is not None:
+                try:
+                    return self._handle_exception(context, execution_error)
+                except Exception as governance_exc:
+                    return self._governance_failure(
+                        context, governance_exc, after_execution=True
+                    )
+            if heartbeat is not None and heartbeat.failed:
+                return self._governance_failure(
+                    context,
+                    heartbeat.failure or RuntimeError("lease heartbeat lost ownership"),
+                    after_execution=True,
+                )
+            try:
+                return self._handle_success(context, result, started)
+            except (
+                Exception
+            ) as exc:  # business result exists but durable commit did not complete
+                return self._governance_failure(context, exc, after_execution=True)
+        finally:
+            if background is None:
+                self.lens.accounting.finish(context)
+            else:
+                background.add_done_callback(
+                    lambda _: self.lens.accounting.finish(context)
+                )
 
     async def _invoke_async(self, *args: Any, **kwargs: Any) -> StructuredToolOutput:
         # Governance may perform synchronous database, filesystem, and sink I/O.
@@ -1396,70 +1414,85 @@ class ToolRuntime:
         if early is not None or bound is None:
             return early  # type: ignore[return-value]
         try:
-            preflight = await _await_thread(self._preflight, context, bound)
-        except Exception as exc:  # governance failed before business execution
-            return self._governance_failure(context, exc, after_execution=False)
-        if preflight is not None:
-            await _await_thread(self._record_preflight_result, context, preflight)
-            return preflight
-        started = datetime.now(timezone.utc)
-        try:
-            heartbeat = self._start_lease_heartbeat(context)
-        except Exception as exc:
-            return self._governance_failure(context, exc, after_execution=False)
-        execution_error: Exception | None = None
-        result: Any = None
-        try:
-            with self._activate_call(context):
-                invocation = self.func(
-                    *self._original_args(bound, context),
-                    **self._original_kwargs(bound, context),
-                )
-                if inspect.isasyncgen(invocation):
-                    stream_result = self._collect_stream_async(context, invocation)
-                    if self.spec.timeout_sec is not None:
-                        result = await asyncio.wait_for(
-                            stream_result, timeout=self.spec.timeout_sec
-                        )
-                    else:
-                        result = await stream_result
-                else:
-                    if self.spec.timeout_sec is not None:
-                        result = await asyncio.wait_for(invocation, timeout=self.spec.timeout_sec)
-                    else:
-                        result = await invocation
-                    if inspect.isgenerator(result):
-                        result = await _await_thread(
-                            self._collect_stream_sync, context, result
-                        )
-        except asyncio.CancelledError:
             try:
-                await _await_thread(self._handle_exception, context, asyncio.CancelledError("Tool execution cancelled."))
+                preflight = await _await_thread(self._preflight, context, bound)
+            except Exception as exc:  # governance failed before business execution
+                return self._governance_failure(context, exc, after_execution=False)
+            if preflight is not None:
+                await _await_thread(self._record_preflight_result, context, preflight)
+                return preflight
+            started = datetime.now(timezone.utc)
+            try:
+                heartbeat = self._start_lease_heartbeat(context)
             except Exception as exc:
-                self._governance_failure(context, exc, after_execution=True)
-            raise
-        except Exception as exc:  # noqa: BLE001 - mapped into tool protocol.
-            execution_error = exc
-        finally:
-            if heartbeat is not None:
-                await _await_thread(heartbeat.stop)
-        if execution_error is not None:
+                return self._governance_failure(context, exc, after_execution=False)
+            execution_error: Exception | None = None
+            result: Any = None
+            try:
+                with self._activate_call(context):
+                    invocation = self.func(
+                        *self._original_args(bound, context),
+                        **self._original_kwargs(bound, context),
+                    )
+                    if inspect.isasyncgen(invocation):
+                        stream_result = self._collect_stream_async(context, invocation)
+                        if self.spec.timeout_sec is not None:
+                            result = await asyncio.wait_for(
+                                stream_result, timeout=self.spec.timeout_sec
+                            )
+                        else:
+                            result = await stream_result
+                    else:
+                        if self.spec.timeout_sec is not None:
+                            result = await asyncio.wait_for(
+                                invocation, timeout=self.spec.timeout_sec
+                            )
+                        else:
+                            result = await invocation
+                        if inspect.isgenerator(result):
+                            result = await _await_thread(
+                                self._collect_stream_sync, context, result
+                            )
+            except asyncio.CancelledError:
+                try:
+                    await _await_thread(
+                        self._handle_exception,
+                        context,
+                        asyncio.CancelledError("Tool execution cancelled."),
+                    )
+                except Exception as exc:
+                    self._governance_failure(context, exc, after_execution=True)
+                raise
+            except Exception as exc:  # noqa: BLE001 - mapped into tool protocol.
+                execution_error = exc
+            finally:
+                if heartbeat is not None:
+                    await _await_thread(heartbeat.stop)
+            if execution_error is not None:
+                try:
+                    return await _await_thread(
+                        self._handle_exception, context, execution_error
+                    )
+                except Exception as governance_exc:
+                    return self._governance_failure(
+                        context, governance_exc, after_execution=True
+                    )
+            if heartbeat is not None and heartbeat.failed:
+                return self._governance_failure(
+                    context,
+                    heartbeat.failure or RuntimeError("lease heartbeat lost ownership"),
+                    after_execution=True,
+                )
             try:
                 return await _await_thread(
-                    self._handle_exception, context, execution_error
+                    self._handle_success, context, result, started
                 )
-            except Exception as governance_exc:
-                return self._governance_failure(context, governance_exc, after_execution=True)
-        if heartbeat is not None and heartbeat.failed:
-            return self._governance_failure(
-                context,
-                heartbeat.failure or RuntimeError("lease heartbeat lost ownership"),
-                after_execution=True,
-            )
-        try:
-            return await _await_thread(self._handle_success, context, result, started)
-        except Exception as exc:  # business result exists but durable commit did not complete
-            return self._governance_failure(context, exc, after_execution=True)
+            except (
+                Exception
+            ) as exc:  # business result exists but durable commit did not complete
+                return self._governance_failure(context, exc, after_execution=True)
+        finally:
+            await _await_thread(self.lens.accounting.finish, context)
 
     def _governance_failure(
         self, context: ToolCallContext, exc: Exception, *, after_execution: bool
@@ -1496,7 +1529,10 @@ class ToolRuntime:
                 type_name=type(exc).__name__,
                 retryable=not uncertain,
             ),
-            metadata={"after_execution": after_execution},
+            metadata={
+                "after_execution": after_execution,
+                "output": {"status": output.status},
+            },
         )
         key = self._context_key(context)
         owner = context.metadata.get("actionlens_owner_id")
@@ -1556,6 +1592,22 @@ class ToolRuntime:
     def _preflight(
         self, context: ToolCallContext, bound: inspect.BoundArguments
     ) -> StructuredToolOutput | None:
+        if (
+            hasattr(self.func, "actionlens_pin_check")
+            and not self.func.actionlens_pin_check()
+        ):
+            return StructuredToolOutput(
+                status="DENIED",
+                error_taxonomy="DefinitionUntrusted",
+                result_summary="Definition pin mismatch.",
+            )
+        denial = check_baseline(self.lens, self.spec, context)
+        if denial:
+            return StructuredToolOutput(
+                status="DENIED",
+                result_summary="Security baseline denied this call.",
+                error_taxonomy=denial,
+            )
         resuming_sync_approval = bool(
             context.metadata.pop("actionlens_sync_approval_resuming", False)
         )
@@ -1578,10 +1630,15 @@ class ToolRuntime:
                 },
             )
             try:
-                decision, modified_args = self._decide_policy(context, bound)
+                decision, modified_args = self._decide_policy(
+                    context, bound, charge_budget=False
+                )
             except (TypeError, ValueError):
-                return StructuredToolOutput(status="DENIED", result_summary="Policy arguments failed validation.",
-                                            error_taxonomy="ValidationError")
+                return StructuredToolOutput(
+                    status="DENIED",
+                    result_summary="Policy arguments failed validation.",
+                    error_taxonomy="ValidationError",
+                )
         safe_args = self._safe_arguments(bound, context)
         if decision.action == "DENY":
             taxonomy = decision.metadata.get("taxonomy", "PermissionDenied")
@@ -1645,12 +1702,26 @@ class ToolRuntime:
                 ),
             )
         args_hash = self._args_hash(bound)
+        if context.principal:
+            args_hash = canonical_operation_hash(
+                [
+                    args_hash,
+                    context.principal.model_dump(mode="json")
+                    | {"granted_scopes": sorted(context.principal.granted_scopes)},
+                ]
+            )
         tool_schema_hash = self._tool_schema_hash()
         context.metadata["actionlens_args_hash"] = args_hash
         context.metadata["actionlens_tool_schema_hash"] = tool_schema_hash
         if key is None and (self.spec.approval_required or decision.action == "PENDING_APPROVAL"
                             or resuming_sync_approval):
             key = self._auto_hash(context, bound)
+        if not evaluate_pdp(self, context, self._operation_arguments(bound)):
+            return StructuredToolOutput(
+                status="DENIED",
+                result_summary="External policy denied this call.",
+                error_taxonomy="ExternalPolicyDenied",
+            )
         existing_record = self.lens.ledger.get(key) if key is not None else None
         stored_hash = getattr(existing_record, "tool_schema_hash", None)
         if stored_hash and stored_hash != tool_schema_hash and stored_hash == self._legacy_schema_hash():
@@ -1694,7 +1765,13 @@ class ToolRuntime:
                         self._apply_modified_args(bound, ticket.modified_args)
                         approved_hash = self._args_hash(bound)
                         approval_decision, _ = self._decide_policy(context, bound, charge_budget=False)
-                        if approval_decision.action == "DENY" or self._args_hash(bound) != approved_hash:
+                        if (
+                            approval_decision.action == "DENY"
+                            or self._args_hash(bound) != approved_hash
+                            or not evaluate_pdp(
+                                self, context, self._operation_arguments(bound)
+                            )
+                        ):
                             return StructuredToolOutput(status="DENIED", result_summary="Approved arguments do not satisfy current policy.",
                                                         error_taxonomy="ApprovalPolicyDenied")
                     except (TypeError, ValueError):
@@ -1831,6 +1908,9 @@ class ToolRuntime:
                                            "inform the user that approval has been submitted, and end the current session."),
                             governance={"ticket_id": stored_ticket.ticket_id, "idempotency_key": key},
                         )
+                    self.lens.accounting.hold(
+                        context, stored_ticket, repository=self.lens.repository
+                    )
                     self.lens._cache_ticket_key(ticket.ticket_id, key)
                     self.lens.dispatch_outbox()
                     resolution_handled, resolved = self._resolve_new_approval(
@@ -1894,6 +1974,25 @@ class ToolRuntime:
                         "inform the user that approval has been submitted, and end the current session."
                     ),
                     governance={"ticket_id": ticket.ticket_id, "idempotency_key": key},
+                )
+        # Recheck after slow policies or a synchronous approval.
+        if (self.spec.egress_scope == EgressScope.EXTERNAL or context.principal) and (
+            denial := check_baseline(self.lens, self.spec, context)
+        ):
+            return StructuredToolOutput(
+                status="DENIED",
+                result_summary="Security baseline denied this call.",
+                error_taxonomy=denial,
+            )
+        if not existing_record or existing_record.status != "SUCCEEDED":
+            try:
+                self.lens.accounting.start(context, self.spec)
+            except QuotaExceeded as exc:
+                return StructuredToolOutput(
+                    status="DENIED",
+                    result_summary="Budget exceeded.",
+                    error_taxonomy="BudgetExceeded",
+                    governance={"scope": str(exc)},
                 )
         context.metadata["actionlens_effective_args_hash"] = self._args_hash(bound)
         context.metadata["actionlens_execution_args_hash"] = canonical_operation_hash(self._operation_arguments(bound))
@@ -2039,7 +2138,23 @@ class ToolRuntime:
         return error.model_copy(update={"message": _truncate_utf8(str(message), 2048)})
 
     def _finalize_stored_output(self, context, payload):
+        if label := payload.get("governance", {}).get("flow_label"):
+            self.lens.declare_input(
+                DataFlowLabel.model_validate(label), context=context
+            )
         output = StructuredToolOutput.model_validate(self.redact(payload, context))
+        # A cached preview or stream tail must not bypass a later quarantine.
+        for ref in output.artifact_refs:
+            if ref.artifact_id:
+                try:
+                    trusted = self.lens._resolve_artifact(ref, context)
+                    self.lens._inherit(trusted, context)
+                except ArtifactPolicyError:
+                    return StructuredToolOutput(
+                        status="DENIED",
+                        result_summary="Stored artifact unavailable.",
+                        error_taxonomy="ArtifactAccessDenied",
+                    )
         result_bytes = len(output.result.encode("utf-8")) if isinstance(output.result, str) else len(_json_bytes(output.result))
         if (result_bytes > self.spec.output.max_inline_bytes
                 or (_top_level_item_count(output.result) or 0) > self.spec.output.max_inline_items):
@@ -2160,7 +2275,29 @@ class ToolRuntime:
         result: Any,
         started: datetime,
     ) -> StructuredToolOutput:
+        label = self._output_label(context)
+        if (
+            label.confidentiality
+            or label.integrity == "untrusted"
+            or self.spec.egress_scope == EgressScope.EXTERNAL
+        ):
+            self.lens.flow_store.merge_label(
+                context, label, external=self.spec.egress_scope == EgressScope.EXTERNAL
+            )
         output, output_ref = self._shape_output(context, result)
+        output.governance["flow_label"] = label.model_dump(mode="json")
+        if self.lens.output_inspector:
+            for ref in output.artifact_refs:
+                if ref.artifact_id:
+                    scan_id = self.lens.output_inspector.enqueue_async_scan(
+                        ref.artifact_id, context=context
+                    )
+                    catalog = getattr(
+                        self.lens.artifact_store, "catalog", self.lens.artifact_store
+                    )
+                    catalog.record_scan(ref.artifact_id, scan_id)
+                    output.governance["scan_id"] = scan_id
+        self.lens.accounting.finish(context, commit=output.status == "SUCCESS")
         output.governance.update(self._execution_identity(context))
         key = self._context_key(context)
         latency_ms = (
@@ -2253,216 +2390,6 @@ class ToolRuntime:
             "tool_schema_hash": "actionlens_tool_schema_hash",
         }.items() if (value := context.metadata.get(key)) is not None}
 
-    def _shape_output(
-        self, context: ToolCallContext, result: Any
-    ) -> tuple[StructuredToolOutput, ArtifactRef | None]:
-        if isinstance(result, StructuredToolOutput):
-            return self._shape_delegated_output(context, result)
-        if isinstance(result, _StreamedArtifactFailure):
-            return (
-                StructuredToolOutput(
-                    status="FAILED",
-                    result_summary="Streaming result could not be persisted as an artifact.",
-                    error_taxonomy="ArtifactPolicyDenied",
-                    recovery_hint=(
-                        "Configure a compatible artifact policy before running this "
-                        "streaming tool again."
-                    ),
-                    governance={"reason": str(result.error)},
-                ),
-                None,
-            )
-        if isinstance(result, _StreamedArtifact):
-            return (
-                StructuredToolOutput(
-                    status="SUCCESS",
-                    result_summary=(
-                        "Streaming result stored as an artifact; returning the configured "
-                        "tail of model-visible lines."
-                    ),
-                    result=_truncate_utf8(result.tail, self.spec.output.max_inline_bytes) or None,
-                    artifact_refs=[result.artifact],
-                    governance={
-                        "streaming": True,
-                        "chunks": result.chunks,
-                        "tail_lines": self.spec.output.streaming_tail_lines,
-                    },
-                ),
-                result.artifact,
-            )
-        if isinstance(result, ArtifactRef):
-            try:
-                self._validate_output_reference(result)
-            except ArtifactPolicyError as exc:
-                return (
-                    StructuredToolOutput(status="FAILED", result_summary="Artifact reference does not comply with security policy.",
-                                         error_taxonomy="ArtifactPolicyDenied", governance={"reason": str(exc)}),
-                    None,
-                )
-            result = self._visible_reference(result, context)
-            return (
-                StructuredToolOutput(
-                    status="SUCCESS",
-                    result_summary="Tool returned an external artifact reference.",
-                    artifact_refs=[result],
-                    governance={"reference_only": True},
-                ),
-                result,
-            )
-        visible_result = self._redact_visible_result(result, context)
-        raw_bytes = _json_bytes(visible_result)
-        item_count = _top_level_item_count(visible_result)
-        exceeds_bytes = len(raw_bytes) > self.spec.output.max_inline_bytes
-        exceeds_items = (
-            item_count is not None
-            and item_count > self.spec.output.max_inline_items
-        )
-        if not exceeds_bytes and not exceeds_items:
-            return (
-                StructuredToolOutput(
-                    status="SUCCESS",
-                    result_summary=_summary(
-                        visible_result,
-                        output_policy=self.spec.output,
-                        artifact_policy=self.lens.artifact_store.policy,
-                    ),
-                    result=visible_result,
-                ),
-                None,
-            )
-        policy = self.lens.artifact_store.policy
-        value_to_store = visible_result if policy.raw_mode == "redact_then_store" else result
-        model_preview = _preview_value(
-            visible_result,
-            limit=self.spec.output.max_inline_bytes,
-            max_items=self.spec.output.max_inline_items,
-        )
-        try:
-            artifact = self.lens.artifact_store.put(
-                value_to_store,
-                metadata=self._artifact_metadata(context),
-                preview=model_preview,
-                redacted=_json_bytes(visible_result) != _json_bytes(result),
-            )
-        except ArtifactPolicyError as exc:
-            return (
-                StructuredToolOutput(
-                    status="FAILED",
-                    result_summary="Result exceeds inline limit and artifact policy denies storage.",
-                    error_taxonomy="ArtifactPolicyDenied",
-                    recovery_hint="Reduce tool output or return a pre-persisted ArtifactRef from the business system.",
-                    governance={"artifact_policy": policy.raw_mode, "reason": str(exc)},
-                ),
-                None,
-            )
-        inline_preview = _truncate_utf8(
-            model_preview, self.spec.output.max_inline_bytes
-        )
-        limits = []
-        if exceeds_bytes:
-            limits.append(f"{self.spec.output.max_inline_bytes} UTF-8 bytes")
-        if exceeds_items:
-            limits.append(f"{self.spec.output.max_inline_items} top-level items")
-        return (
-            StructuredToolOutput(
-                status="SUCCESS",
-                result_summary=(
-                    f"Result exceeds the inline limit ({', '.join(limits)}); "
-                    "it has been truncated and stored as an artifact."
-                ),
-                result=inline_preview,
-                artifact_refs=[artifact],
-                governance={"truncated": True},
-            ),
-            artifact,
-        )
-
-    def _shape_delegated_output(
-        self,
-        context: ToolCallContext,
-        delegated: StructuredToolOutput,
-    ) -> tuple[StructuredToolOutput, ArtifactRef | None]:
-        """Apply local output policy to a successful delegated tool response."""
-
-        if delegated.status != "SUCCESS":
-            return (
-                StructuredToolOutput(
-                    status="FAILED",
-                    result_summary="A delegated tool returned a non-success result.",
-                    error_taxonomy=delegated.error_taxonomy or "DelegatedToolFailure",
-                    recovery_hint=(
-                        "Inspect the delegated tool's durable status before retrying "
-                        "a side-effecting operation."
-                    ),
-                    governance={"delegated_status": delegated.status},
-                ),
-                None,
-            )
-
-        shaped, local_ref = self._shape_output(context, delegated.result)
-        if shaped.status != "SUCCESS":
-            return shaped, local_ref
-        # A remote runner's artifact preview is untrusted input. It may not
-        # have been produced under this lens's redaction or confidentiality
-        # policy, so never copy it into local model output or trajectories.
-        try:
-            for ref in delegated.artifact_refs:
-                self._validate_output_reference(ref)
-        except ArtifactPolicyError:
-            return StructuredToolOutput(status="FAILED", result_summary="Delegated artifact reference violates local policy.",
-                                        error_taxonomy="ArtifactPolicyDenied"), None
-        delegated_refs = [
-            self._visible_reference(ref, context).model_copy(update={"preview": None})
-            for ref in delegated.artifact_refs
-        ]
-        artifact_refs: list[ArtifactRef] = []
-        seen_refs: set[tuple[str, str]] = set()
-        for ref in [*delegated_refs, *shaped.artifact_refs]:
-            identity = (ref.uri, ref.sha256)
-            if identity not in seen_refs:
-                seen_refs.add(identity)
-                artifact_refs.append(ref)
-        summary = shaped.result_summary
-        if delegated_refs and delegated.result is None:
-            summary = "Delegated tool returned artifact references."
-        return (
-            StructuredToolOutput(
-                status="SUCCESS",
-                result_summary=summary,
-                result=shaped.result,
-                artifact_refs=artifact_refs,
-                governance={
-                    **shaped.governance,
-                    "delegated": True,
-                    "delegated_artifact_previews_withheld": bool(delegated_refs),
-                },
-            ),
-            local_ref or (delegated_refs[0] if delegated_refs else None),
-        )
-
-    def _visible_reference(self, ref: ArtifactRef, context: ToolCallContext) -> ArtifactRef:
-        # Preserve the store identity; only descriptive, model-visible fields
-        # are transformed. The store rechecks authoritative ACL/crypto data.
-        updates = {"preview": self.redact(ref.preview, context),
-                   "confidentiality": self.redact(ref.confidentiality, context)}
-        if ref.provenance is not None:
-            updates["provenance"] = type(ref.provenance).model_validate(
-                self.redact(ref.provenance.model_dump(mode="json"), context)
-            )
-        updates["preview"] = (_truncate_utf8(str(updates["preview"]), self.spec.output.max_inline_bytes)
-                              if updates["preview"] is not None else None)
-        return ref.model_copy(update=updates)
-
-    def _validate_output_reference(self, artifact: ArtifactRef) -> None:
-        uri = artifact.uri
-        scheme = urlsplit(uri).scheme
-        if scheme in {"", "file"} or (len(uri) >= 3 and uri[1] == ":"):
-            if self.lens.artifact_store.policy.raw_mode == "reference_only":
-                raise ArtifactPolicyError("reference_only mode requires an approved external URI scheme")
-            self.lens.artifact_store._local_path(artifact)
-        else:
-            self.lens.artifact_store.validate_reference(artifact)
-
     def _collect_stream_sync(
         self, context: ToolCallContext, stream: Generator[Any, None, None]
     ) -> _StreamedArtifact | _StreamedArtifactFailure:
@@ -2477,16 +2404,8 @@ class ToolRuntime:
                 collector.finalize(buffer)
             except ArtifactPolicyError as exc:
                 return _StreamedArtifactFailure(exc)
-            collector.release()
-            buffer.seek(0)
             try:
-                artifact = self.lens.artifact_store.put_stream(
-                    buffer,
-                    media_type=collector.media_type,
-                    metadata=self._artifact_metadata(context),
-                    preview="Streaming output stored as an artifact.",
-                    redacted=collector.redacted,
-                )
+                artifact = collector.persist(buffer)
             except ArtifactPolicyError as exc:
                 return _StreamedArtifactFailure(exc)
         return _StreamedArtifact(
@@ -2510,17 +2429,8 @@ class ToolRuntime:
                 return _StreamedArtifactFailure(exc)
             finally:
                 await stream.aclose()
-            collector.release()
-            buffer.seek(0)
             try:
-                artifact = await _await_thread(
-                    self.lens.artifact_store.put_stream,
-                    buffer,
-                    media_type=collector.media_type,
-                    metadata=self._artifact_metadata(context),
-                    preview="Streaming output stored as an artifact.",
-                    redacted=collector.redacted,
-                )
+                artifact = await _await_thread(collector.persist, buffer)
             except ArtifactPolicyError as exc:
                 return _StreamedArtifactFailure(exc)
         return _StreamedArtifact(
@@ -2529,12 +2439,26 @@ class ToolRuntime:
             chunks=collector.chunks,
         )
 
-    @staticmethod
-    def _artifact_metadata(context: ToolCallContext) -> dict[str, Any]:
+    def _output_label(self, context):
+        state = (
+            self.lens.flow_store.get_state(context)
+            .join(context.flow_label)
+            .join(self.spec.output_label)
+        )
+        return DataFlowLabel(
+            integrity=state.integrity,
+            confidentiality=state.confidentiality,
+            source_tool=self.spec.name,
+            source_call_id=context.call_id,
+        )
+
+    def _artifact_metadata(self, context: ToolCallContext) -> dict[str, Any]:
         return {
             "project": context.project,
             "environment": context.environment,
             "tenant_id": context.tenant_id,
+            "actor_id": context.actor_id,
+            "label": self._output_label(context).model_dump(mode="json"),
             "session_id": context.session_id,
             "run_id": context.run_id,
             "tool_name": context.tool_name,
@@ -2691,19 +2615,26 @@ class ToolRuntime:
         return canonical_operation_hash(args)
 
     def contract_hash(self) -> str:
-        return canonical_operation_hash({
-            "contract": "actionlens.contract.v2",
-            "name": self.spec.name,
-            "risk": self.spec.risk.value,
-            "idempotency": self.spec.idempotency.value,
-            "key_param": self.spec.idempotency_key_param,
-            "ignore": sorted(set(self.spec.hash_ignore_keys)),
-            "validation": self.spec.validation_mode,
-            "fencing": self.spec.fencing_supported,
-            "approval_required": self.spec.approval_required,
-            "parameters": self._input_schema,
-            "external": getattr(self.func, "actionlens_schema_fingerprint", None),
-        })
+        return canonical_operation_hash(
+            {
+                **(
+                    {"definition_pin": self.func.actionlens_pin_hash}
+                    if hasattr(self.func, "actionlens_pin_hash")
+                    else {}
+                ),
+                "contract": "actionlens.contract.v2",
+                "name": self.spec.name,
+                "risk": self.spec.risk.value,
+                "idempotency": self.spec.idempotency.value,
+                "key_param": self.spec.idempotency_key_param,
+                "ignore": sorted(set(self.spec.hash_ignore_keys)),
+                "validation": self.spec.validation_mode,
+                "fencing": self.spec.fencing_supported,
+                "approval_required": self.spec.approval_required,
+                "parameters": self._input_schema,
+                "external": getattr(self.func, "actionlens_schema_fingerprint", None),
+            }
+        )
 
     def runtime_config_hash(self) -> str:
         return canonical_operation_hash(self.spec.model_dump(mode="json", exclude={
@@ -2724,6 +2655,15 @@ class ToolRuntime:
                 "output": {"include_raw_in_trajectory"},
             },
         )
+        for key in (
+            "isolation",
+            "output_label",
+            "egress_scope",
+            "required_scopes",
+            "audience",
+            "cost_micros",
+        ):
+            spec_payload.pop(key, None)
         # Default validation keeps pre-fix schema fingerprints readable. Tool
         # identity is checked independently by the repository.
         if self.spec.validation_mode == "strict":
@@ -2811,18 +2751,6 @@ class ToolRuntime:
         return kwargs
 
 
-class _StreamedArtifact:
-    def __init__(self, *, artifact: ArtifactRef, tail: str, chunks: int) -> None:
-        self.artifact = artifact
-        self.tail = tail
-        self.chunks = chunks
-
-
-class _StreamedArtifactFailure:
-    def __init__(self, error: ArtifactPolicyError) -> None:
-        self.error = error
-
-
 def _json_safe_value(value: Any) -> Any:
     """Return a JSON-native value for model output and durable trajectory data.
 
@@ -2850,12 +2778,6 @@ def _validate_argument_value(adapter: TypeAdapter, value: Any, *, strict: bool) 
     return adapter.validate_python(value, strict=strict)
 
 
-def _json_bytes(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False, default=str, sort_keys=True).encode(
-        "utf-8"
-    )
-
-
 def _safe_reference(value: str | None) -> str | None:
     if value is None:
         return None
@@ -2869,96 +2791,6 @@ def _safe_reference(value: str | None) -> str | None:
     if parts.port is not None:
         netloc += f":{parts.port}"
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-
-
-def _summary(
-    value: Any,
-    *,
-    output_policy: OutputPolicy,
-    artifact_policy: ArtifactPolicy,
-) -> str:
-    content_allowed = (
-        output_policy.summary_includes_content
-        and artifact_policy.raw_mode not in {"deny", "reference_only"}
-        and artifact_policy.encryption != "provider"
-    )
-    summary_limit = min(160, output_policy.max_inline_bytes)
-    if isinstance(value, str):
-        if content_allowed:
-            return _truncate_utf8(value, summary_limit, marker="...(truncated)")
-        return (
-            "Returned string "
-            f"({len(value.encode('utf-8'))} UTF-8 bytes, sha256={sha256(value.encode('utf-8')).hexdigest()[:12]})"
-        )
-    if isinstance(value, dict):
-        if not content_allowed:
-            return f"Returned dict with {len(value)} keys"
-        if output_policy.summary_fields is not None:
-            selected = {
-                name: value[name]
-                for name in output_policy.summary_fields
-                if name in value
-            }
-            if not selected:
-                return "Returned dict with no configured summary fields present"
-            rendered = json.dumps(selected, ensure_ascii=False, default=str, separators=(",", ":"))
-            return "Returned dict summary: " + _truncate_utf8(
-                rendered, summary_limit, marker="...(truncated)"
-            )
-        return f"Returned dict with keys: {', '.join(list(map(str, value.keys()))[:8])}"
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return f"Returned {type(value).__name__} with {len(value)} items"
-    return f"Returned {type(value).__name__}"
-
-
-def _preview_value(value: Any, *, limit: int, max_items: int) -> str:
-    value = _truncate_top_level_items(value, max_items)
-    if isinstance(value, str):
-        text = value
-    else:
-        text = json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
-    return _truncate_utf8(text, limit, marker="...(artifact preview truncated)")
-
-
-def _truncate_utf8(text: str, limit: int, *, marker: str = "") -> str:
-    if limit <= 0:
-        return ""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= limit:
-        return text
-    marker_bytes = marker.encode("utf-8")
-    prefix_limit = limit - len(marker_bytes)
-    if prefix_limit < 0:
-        marker = ""
-        prefix_limit = limit
-    prefix = encoded[:prefix_limit]
-    while prefix:
-        try:
-            visible = prefix.decode("utf-8")
-            return visible + marker
-        except UnicodeDecodeError:
-            prefix = prefix[:-1]
-    return marker if len(marker.encode("utf-8")) <= limit else ""
-
-
-def _top_level_item_count(value: Any) -> int | None:
-    if isinstance(value, (dict, list, tuple, set, frozenset)):
-        return len(value)
-    return None
-
-
-def _truncate_top_level_items(value: Any, max_items: int) -> Any:
-    if max_items < 0:
-        return value
-    if isinstance(value, dict):
-        return dict(list(value.items())[:max_items])
-    if isinstance(value, list):
-        return value[:max_items]
-    if isinstance(value, tuple):
-        return value[:max_items]
-    if isinstance(value, (set, frozenset)):
-        return sorted(value, key=lambda item: repr(item))[:max_items]
-    return value
 
 
 def _drop_keys(value: Any, keys: set[str]) -> Any:
@@ -2978,7 +2810,7 @@ def _drop_keys(value: Any, keys: set[str]) -> Any:
 def _make_artifact_navigation_tools(lens: ActionLens):
     @lens.tool(name="artifact_read", risk=RiskLevel.READ, max_bytes=8192)
     def artifact_read(
-        artifact: ArtifactRef,
+        artifact: ArtifactRef | str,
         offset: int = 0,
         limit: int = 4096,
         __al_ctx: ToolCallContext | None = None,
@@ -2992,11 +2824,12 @@ def _make_artifact_navigation_tools(lens: ActionLens):
 
     @lens.tool(name="artifact_grep", risk=RiskLevel.READ, max_bytes=8192)
     def artifact_grep(
-        artifact: ArtifactRef,
+        artifact: ArtifactRef | str,
         needle: str,
         offset: int = 0,
         scan_bytes: int = 16 * 1024,
         max_matches: int = 20,
+        cursor: str | None = None,
         __al_ctx: ToolCallContext | None = None,
     ) -> dict[str, Any]:
         return lens.grep_artifact(
@@ -3005,6 +2838,7 @@ def _make_artifact_navigation_tools(lens: ActionLens):
             offset=offset,
             scan_bytes=scan_bytes,
             max_matches=max_matches,
+            cursor=cursor,
             context=__al_ctx,
         )
 

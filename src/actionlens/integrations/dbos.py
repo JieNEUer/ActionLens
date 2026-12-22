@@ -11,7 +11,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from actionlens.models import ToolCallContext
+from actionlens.models import DelegationPrincipal, ToolCallContext
 
 from ._invoke import invoke_async
 
@@ -28,6 +28,7 @@ def context_from_dbos_workflow(
     environment: str = "default",
     tenant_id: str | None = None,
     actor_id: str | None = None,
+    principal: DelegationPrincipal | None = None,
     authorization_fingerprint: str | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> ToolCallContext:
@@ -67,6 +68,7 @@ def context_from_dbos_workflow(
         call_id=stable_call_id,
         tool_name=tool_name,
         actor_id=actor_id,
+        principal=principal,
         authorization_fingerprint=authorization_fingerprint,
         framework="dbos",
         attempt=attempt,

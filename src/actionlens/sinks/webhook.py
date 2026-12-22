@@ -104,7 +104,10 @@ class WebhookSink:
         self._dns_cache_lock = threading.Lock()
         self._dns_cache: tuple[float, tuple[_ResolvedAddress, ...]] | None = None
 
-    def emit(self, event: TrajectoryEvent) -> None:
+    def deliver_record(self, record):
+        self.emit(record.event, delivery_id=record.delivery_id)
+
+    def emit(self, event: TrajectoryEvent, *, delivery_id: str | None = None) -> None:
         payload = event.model_dump_json(exclude_none=True).encode("utf-8")
         if len(payload) > self.max_payload_bytes:
             raise WebhookDeliveryError("webhook payload exceeds configured limit", retryable=False)
@@ -117,12 +120,15 @@ class WebhookSink:
         key = secret.encode("utf-8") if isinstance(secret, str) else secret
         signature = hmac.new(key, timestamp.encode("ascii") + b"." + payload, hashlib.sha256).hexdigest()
         request = urllib.request.Request(
-            self.endpoint, data=payload, method="POST",
+            self.endpoint,
+            data=payload,
+            method="POST",
             headers={
                 "Content-Type": "application/json",
                 "X-ActionLens-Timestamp": timestamp,
                 "X-ActionLens-Signature": f"sha256={signature}",
                 "X-ActionLens-Event-Id": event.event_id,
+                "X-ActionLens-Delivery-Id": delivery_id or event.event_id,
                 "X-ActionLens-Key-Id": key_id,
             },
         )

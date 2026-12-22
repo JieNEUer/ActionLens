@@ -129,7 +129,7 @@ class _Result:
 
 
 class _FakeConnection:
-    def __init__(self, version: int = 11) -> None:
+    def __init__(self, version: int = 12) -> None:
         self.calls: list[tuple[str, object]] = []
         self.version = version
 
@@ -147,7 +147,7 @@ class _FakeConnection:
 
 
 class _FakePool:
-    def __init__(self, version: int = 11) -> None:
+    def __init__(self, version: int = 12) -> None:
         self.conn = _FakeConnection(version)
 
     @contextmanager
@@ -163,7 +163,7 @@ def test_postgres_pool_schema_guard_and_migration_lock() -> None:
     repository = al.PostgresGovernanceRepository(
         "postgresql://unused", pool=pool, verify_schema=True
     )
-    assert repository.verify_schema()["current"] == 11
+    assert repository.verify_schema()["current"] == 12
     assert repository.pool_stats()["pool_available"] == 1
     repository.migrate()
     assert any(

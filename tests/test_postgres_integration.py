@@ -210,13 +210,14 @@ def test_postgres_migration_is_concurrent_and_preserves_schema_10_compatibility(
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             list(executor.map(lambda repository: repository.migrate(), repositories))
-        assert repositories[0].schema_status()["current"] == 11
+        assert repositories[0].schema_status()["current"] == 12
 
         with psycopg.connect(isolated_postgres_dsn, autocommit=True) as connection:
-            connection.execute("DELETE FROM actionlens_schema_migrations WHERE version=11")
-        assert repositories[0].verify_schema()["current"] == 10
+            connection.execute("DELETE FROM actionlens_schema_migrations WHERE version=12")
+        with pytest.raises(al.SchemaCompatibilityError):
+            repositories[0].verify_schema()
         repositories[1].migrate()
-        assert repositories[0].verify_schema()["current"] == 11
+        assert repositories[0].verify_schema()["current"] == 12
     finally:
         for repository in repositories:
             repository.close()
@@ -411,6 +412,8 @@ def test_postgres_ticket_page_expiry_and_health(isolated_postgres_dsn, tmp_path,
                 )
                 assert conn.execute("SELECT to_regclass('idx_al_gov_ticket') AS idx").fetchone()["idx"]
             monkeypatch.setattr(repo, "get_ticket", lambda *_: pytest.fail("N+1"))
+            assert len(repo.list_tickets(status="PENDING")) == 4
+            assert repo.expire_due_tickets(limit=1) == 1
             assert [t.ticket_id for t in repo.list_tickets(status="PENDING", limit=1, offset=1)] == [ids[2]]
             assert [t.ticket_id for t in repo.list_tickets(status="EXPIRED")] == [ids[0]]
             assert repo.get_ledger("0").status == "EXPIRED"

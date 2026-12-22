@@ -44,6 +44,7 @@ class LedgerRecord:
     attempt: int = 0
     fencing_token: int = 0
     last_error: str | None = None
+    principal: dict[str,Any] | None=None
 
 
 class MemoryLedger:

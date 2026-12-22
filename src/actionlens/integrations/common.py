@@ -175,6 +175,8 @@ def context_from_framework(
         metadata = base.pop("metadata")
         values = {**metadata, **base, **values}
     known = {
+        "principal",
+        "flow_label",
         "project",
         "environment",
         "tenant_id",
@@ -188,19 +190,29 @@ def context_from_framework(
     }
     return ToolCallContext(
         project=str(values.get("project") or project),
+        principal=values.get("principal"),
+        flow_label=values.get("flow_label", {}),
         environment=str(values.get("environment") or "default"),
         tenant_id=_optional_str(values.get("tenant_id")),
-        session_id=str(values.get("session_id") or values.get("thread_id") or "generated"),
+        session_id=str(
+            values.get("session_id") or values.get("thread_id") or "generated"
+        ),
         run_id=str(values.get("run_id") or f"run-{uuid4().hex}"),
-        call_id=str(values.get("call_id") or values.get("tool_call_id") or f"call-{uuid4().hex}"),
+        call_id=str(
+            values.get("call_id") or values.get("tool_call_id") or f"call-{uuid4().hex}"
+        ),
         parent_call_id=_optional_str(values.get("parent_call_id")),
         actor_id=_optional_str(values.get("actor_id") or values.get("user_id")),
-        authorization_fingerprint=_optional_str(values.get("authorization_fingerprint")),
+        authorization_fingerprint=_optional_str(
+            values.get("authorization_fingerprint")
+        ),
         tool_name=tool_name,
         framework=framework,
         attempt=int(values.get("attempt") or 0),
         context_source="explicit",
-        metadata={key: _json_safe(value) for key, value in values.items() if key not in known},
+        metadata={
+            key: _json_safe(value) for key, value in values.items() if key not in known
+        },
     )
 
 

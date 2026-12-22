@@ -11,6 +11,93 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+class IntegrityLevel(str, Enum):
+    TRUSTED = "trusted"
+    UNTRUSTED = "untrusted"
+
+
+class EgressScope(str, Enum):
+    NONE = "none"
+    INTERNAL = "internal"
+    EXTERNAL = "external"
+
+
+class DataFlowLabel(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    integrity: IntegrityLevel = IntegrityLevel.TRUSTED
+    confidentiality: frozenset[str] = frozenset()
+    source_tool: str = ""
+    source_call_id: str = ""
+
+
+class RunFlowState(DataFlowLabel):
+    external_egress_observed: bool = False
+    touched_artifact_ids: tuple[str, ...] = ()
+    version: int = 0
+
+    def join(
+        self,
+        label: DataFlowLabel,
+        artifact_id: str | None = None,
+        external: bool = False,
+    ):
+        touched = self.touched_artifact_ids
+        if artifact_id and artifact_id not in touched:
+            touched += (artifact_id,)
+        return RunFlowState(
+            integrity=IntegrityLevel.UNTRUSTED
+            if IntegrityLevel.UNTRUSTED in (self.integrity, label.integrity)
+            else IntegrityLevel.TRUSTED,
+            confidentiality=self.confidentiality | label.confidentiality,
+            source_tool=label.source_tool,
+            source_call_id=label.source_call_id,
+            external_egress_observed=self.external_egress_observed or external,
+            touched_artifact_ids=touched,
+            version=self.version + 1,
+        )
+
+
+class DelegationPrincipal(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    subject_id: str = Field(min_length=1)
+    actor_chain: tuple[str, ...] = ()
+    granted_scopes: frozenset[str]
+    audience: str = Field(min_length=1)
+    expires_at: datetime
+    max_hops: int = Field(default=3, ge=0)
+    issuer_verified: bool = False
+    issuer: str = ""
+
+    @model_validator(mode="after")
+    def check_chain(self):
+        if (
+            self.expires_at.utcoffset() is None
+            or len(self.actor_chain) > self.max_hops
+            or any(not a.strip() for a in self.actor_chain)
+        ):
+            raise ValueError("invalid delegation chain or expiry")
+        return self
+
+    def delegate(self, actor: str, *, scopes: frozenset[str], expires_at: datetime):
+        if not scopes <= self.granted_scopes or expires_at >= self.expires_at:
+            raise ValueError("delegation must attenuate authority and shorten expiry")
+        return DelegationPrincipal.model_validate(
+            {
+                **self.model_dump(),
+                "actor_chain": (*self.actor_chain, actor),
+                "granted_scopes": scopes,
+                "expires_at": expires_at,
+            }
+        )
+
+
+class SyncExecutionIsolation(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    pool_name: str = Field(default="default", min_length=1)
+    max_workers: int = Field(default=8, gt=0)
+    leak_warning_after_sec: float = Field(default=300, gt=0, allow_inf_nan=False)
+
+
 class RiskLevel(str, Enum):
     READ = "READ"
     EXTERNAL_IO = "EXTERNAL_IO"
@@ -146,6 +233,9 @@ class ArtifactRef(BaseModel):
     media_metadata: MediaMetadata | None = None
     provenance: ArtifactProvenance | None = None
     descriptor_id: str | None = None
+    artifact_id: str | None = None
+    label: DataFlowLabel = Field(default_factory=DataFlowLabel)
+    source_tool: str | None = None
     access_scope: dict[str, str | None] = Field(default_factory=dict)
 
 
@@ -261,6 +351,16 @@ class OutputPolicy(BaseModel):
 
 
 class ToolCallContext(BaseModel):
+    principal: DelegationPrincipal | None = None
+    flow_label: DataFlowLabel = Field(default_factory=DataFlowLabel)
+    actual_cost_micros: int | None = Field(default=None, ge=0)
+
+    @property
+    def cancellation_token(self):
+        from .isolation import current_token
+
+        return current_token.get()
+
     project: str
     session_id: str
     run_id: str
@@ -297,6 +397,7 @@ class StructuredToolOutput(BaseModel):
 
 
 class TrajectoryEvent(BaseModel):
+    principal: DelegationPrincipal | None = None
     schema_version: str = "actionlens.event.v1"
     event_id: str
     timestamp: datetime
@@ -327,6 +428,7 @@ class TrajectoryEvent(BaseModel):
 
 
 class OutboxRecord(BaseModel):
+    destination_id: str = "default"
     delivery_id: str
     event: TrajectoryEvent
     attempt: int = 0
@@ -354,6 +456,12 @@ class ToolSpec(BaseModel):
     cache_scope_fn: Callable[[dict[str, Any], ToolCallContext], str] | None = Field(
         default=None, exclude=True
     )
+    isolation: SyncExecutionIsolation | None = None
+    output_label: DataFlowLabel = Field(default_factory=DataFlowLabel)
+    egress_scope: EgressScope = EgressScope.NONE
+    required_scopes: frozenset[str] = frozenset()
+    audience: str | None = None
+    cost_micros: int = Field(default=0, ge=0)
     timeout_sec: float | None = Field(default=None, gt=0)
     run_sync_in_thread: bool = False
     cache_ttl_sec: float = Field(default=300.0, gt=0)

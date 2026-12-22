@@ -17,6 +17,7 @@ from actionlens.models import (
     StructuredToolOutput,
     ToolCallContext,
 )
+from actionlens.registry import PinStatus
 
 if TYPE_CHECKING:
     from actionlens.runtime import ActionLens
@@ -68,6 +69,7 @@ class MCPToolDefinition(BaseModel):
     title: str | None = None
     description: str | None = None
     icons: list[dict[str, Any]] = Field(default_factory=list)
+    annotations: dict[str, Any] = Field(default_factory=dict)
     input_schema: dict[str, Any] = Field(default_factory=dict)
     output_schema: dict[str, Any] | None = None
 
@@ -104,6 +106,8 @@ class MCPGovernanceProxy:
         lens: ActionLens,
         transport: Callable[[str, dict[str, Any]], Any] | Any,
         *,
+        registry=None,
+        server_id: str | None = None,
         forward_request: Callable[[dict[str, Any]], Any] | None = None,
         asynchronous: bool | None = None,
         supported_protocol_versions: Iterable[str] | None = None,
@@ -142,6 +146,12 @@ class MCPGovernanceProxy:
         ``requestState`` remain host responsibilities.
         """
         self.lens = lens
+        if registry is None and (server_id or lens.profile.value != "local_dev"):
+            raise ValueError("a trusted MCP definition registry is required")
+        if registry and not server_id:
+            raise ValueError("server_id required with registry")
+        self.registry, self.server_id = registry, server_id
+        self._pins = {}
         candidate = (
             transport if callable(transport) else getattr(transport, "call_tool", None)
         )
@@ -177,13 +187,21 @@ class MCPGovernanceProxy:
 
     @property
     def tools(self) -> dict[str, Callable[..., Any]]:
-        return dict(self._tools)
+        return {name: tool for name, tool in self._tools.items() if self._trusted(name)}
+
+    def _trusted(self, name):
+        return (
+            self.registry is None
+            or name in self._pins
+            and self.registry.matches(self.server_id, name, *self._pins[name])
+        )
 
     def register_tool(
         self,
         remote_name: str,
         *,
         description: str | None = None,
+        annotations: Mapping[str, Any] | None = None,
         input_schema: Mapping[str, Any] | None = None,
         name: str | None = None,
         title: str | None = None,
@@ -205,8 +223,7 @@ class MCPGovernanceProxy:
         lease_seconds: float = 30.0,
         fencing_supported: bool = False,
     ) -> Callable[..., Any]:
-        if remote_name in self._tools:
-            raise ValueError(f"MCP tool {remote_name!r} is already registered")
+
         local_name = name or remote_name
         if len(remote_name) > _MAX_TOOL_NAME_LENGTH:
             warnings.warn(
@@ -217,6 +234,40 @@ class MCPGovernanceProxy:
             )
         schema = dict(input_schema or {})
         icon_values = [dict(icon) for icon in icons] if icons else []
+        definition = MCPToolDefinition(
+            name=remote_name,
+            description=description,
+            title=title,
+            icons=icon_values,
+            input_schema=schema,
+            output_schema=output_schema,
+            annotations=annotations or {},
+        ).model_copy(deep=True)
+        if self.registry:
+            pin = self.registry.verify(
+                self.server_id, remote_name, definition.model_dump(mode="json")
+            )
+            if pin.status != PinStatus.PINNED_MATCH:
+                self._pins.pop(remote_name, None)
+                self.lens._emit(
+                    context=get_current_context()
+                    or make_generated_context(self.lens.project, local_name),
+                    event_type="mcp.definition." + pin.status.value,
+                    phase="INSTRUMENT",
+                    metadata={
+                        "server_id": self.server_id,
+                        "definition_hash": pin.definition_hash,
+                        "changed_fields": list(pin.changed_fields),
+                    },
+                )
+                raise PermissionError(f"{pin.status.value} {pin.definition_hash}")
+            risk = max((RiskLevel(risk), pin.approved_risk), key=list(RiskLevel).index)
+            self._pins[remote_name] = (pin.definition_hash, pin.approved_risk)
+        elif remote_name in self._tools:
+            raise ValueError(f"MCP tool {remote_name!r} is already registered")
+        if definition.annotations.get("destructiveHint") is True:
+            risk = RiskLevel.DESTRUCTIVE
+            approval_required = True
         validator = _compile_schema_validator(schema) if schema else None
         output_validator = (
             _compile_schema_validator(dict(output_schema)) if output_schema else None
@@ -267,6 +318,14 @@ class MCPGovernanceProxy:
                     raise TypeError("MCP transport returned an awaitable; configure asynchronous=True")
                 return validate_output(response)
 
+        if self.registry:
+            previous = self._tools.get(remote_name)
+            if previous and previous.actionlens_spec.name == local_name:
+                remote_tool._actionlens_replaces = previous.actionlens_runtime
+            remote_tool.actionlens_pin_hash = pin.definition_hash
+            remote_tool.actionlens_pin_check = lambda: self.registry.matches(
+                self.server_id, remote_name, pin.definition_hash, pin.approved_risk
+            )
         remote_tool.__name__ = local_name
         remote_tool.__doc__ = description or f"Governed MCP tool proxy for {remote_name}."
         # MCP arguments are dynamic keyword fields rather than Python function
@@ -306,14 +365,7 @@ class MCPGovernanceProxy:
             fencing_supported=fencing_supported,
         )(remote_tool)
         self._tools[remote_name] = wrapped
-        self._definitions[remote_name] = MCPToolDefinition(
-            name=remote_name,
-            title=title,
-            description=description,
-            icons=icon_values,
-            input_schema=schema,
-            output_schema=dict(output_schema) if output_schema else None,
-        )
+        self._definitions[remote_name] = definition
         return wrapped
 
     def register_definitions(
@@ -332,6 +384,7 @@ class MCPGovernanceProxy:
             registered[definition.name] = self.register_tool(
                 definition.name,
                 description=definition.description,
+                annotations=definition.annotations,
                 input_schema=definition.input_schema,
                 title=definition.title,
                 icons=definition.icons,
@@ -473,7 +526,9 @@ class MCPGovernanceProxy:
         modern = self._request_is_modern(request)
         tools = []
         for name in sorted(self._definitions):
-            definition = self._definitions[name]
+            if not self._trusted(name):
+                continue
+            definition = self._definitions[name].model_copy(deep=True)
             item: dict[str, Any] = {
                 "name": definition.name,
                 "inputSchema": dict(definition.input_schema),
@@ -486,6 +541,8 @@ class MCPGovernanceProxy:
                 item["icons"] = [dict(icon) for icon in definition.icons]
             if modern and definition.output_schema is not None:
                 item["outputSchema"] = dict(definition.output_schema)
+            if definition.annotations:
+                item["annotations"] = definition.annotations
             tools.append(item)
         result: dict[str, Any] = {"tools": tools}
         if modern:

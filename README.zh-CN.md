@@ -82,7 +82,7 @@ ActionLens 将这些问题变成明确的运行时协议，同时让宿主框架
 
 ## 当前状态
 
-当前仓库提供 v1.5.6 稳定协议，重点是多实例安全治理、有界生产数据路径、基于证据的恢复、可靠审计投递、明确的 artifact 机密性，以及低侵入的持久运行时桥接：
+当前仓库提供 v1.6.0 稳定协议，重点是多实例安全治理、有界生产数据路径、基于证据的恢复、可靠审计投递、明确的 artifact 机密性，以及低侵入的持久运行时桥接：
 
 - 支持同步和异步函数的 `@lens.tool(...)` 装饰器
 - 面向模型可见结果的 `StructuredToolOutput`
@@ -237,8 +237,8 @@ lens.reset_run(run_id)
 
 启用字节配额后，`ArtifactPolicy.max_tracked_runs` 默认上限为 10,000。
 可用 `budget_idle_ttl_sec` 回收空闲的 Artifact 计数，用 `BudgetPolicy.idle_ttl_sec`
-回收调用计数。空闲期满后恢复的任务会重新获得配额，应将 TTL 设得长于最长暂停时间，
-或继续显式调用 `reset_run`。
+回收调用计数。统一预算会在等待审批期间冻结空闲计时。请将 TTL 设得长于其他暂停时间，
+包括批准到实际执行之间的间隔。本地文件计数仍单独计时。
 
 多副本共享调用配额时，先执行 `actionlens migrate` 补建 PostgreSQL 预算表和审批索引，
 各副本使用相同的预算 ID 和限额。
@@ -251,7 +251,8 @@ budget = al.BudgetPolicy(
 lens = al.ActionLens(repository=repository, policies=[budget])
 ```
 
-调用计数包含被预算拒绝的尝试。文件存储和 Artifact 字节计数仍限本地实例。
+内建预算在执行前预留、成功后结算，拒绝不消耗次数。跨副本读写和共享字节额度
+可配置 [PostgreSQL 目录与对象存储](GOVERNANCE_CONTRACTS.md#multi-replica-setup)。
 审批队列可用 `lens.ticket_store.list(status="PENDING", limit=50, offset=0)` 分页。
 
 ## 媒体元数据与 Provenance
@@ -700,7 +701,7 @@ print(sink.stats())
 ## 设计边界
 
 [治理契约与迁移说明](GOVERNANCE_CONTRACTS.md) 明确了参数校验、审批执行期限、副作用恢复、
-实例内预算、artifact 身份、可靠投递与证据验证。内建预算不提供跨 worker 或重启的全局额度；
+预算范围、artifact 身份、可靠投递与证据验证。使用 PostgreSQL 可跨 worker 共享额度。
 错误证据默认仅保留分类；签名引用本身不代表已验证签名。
 
 - ActionLens 不是 agent 框架。
@@ -725,6 +726,12 @@ ACTIONLENS_POSTGRES_DSN=postgresql://postgres@127.0.0.1:55432/postgres \
   python benchmarks/postgres.py --output postgres-query-plan.json
 ```
 
+
+## 1.6.0 多副本治理和恢复
+
+使用 PostgreSQL 时，请先执行 `actionlens migrate`，将数据库升级至 schema 12。
+[部署说明](GOVERNANCE_CONTRACTS.md#multi-replica-setup) 包含共享存储、配额冻结、审批过期清理、
+独立通知通道及身份验证配置。默认本地模式继续使用 SQLite 和文件。
 
 ## 1.5.6 生产环境变化
 
@@ -751,7 +758,8 @@ provenance 经过治理；导出保留 descriptor_id、scope、confidentiality�
 文本和字节流按块解码 UTF-8，有限宽度的正则保留跨块匹配窗口。
 `redact_then_store` 只暂存脱敏后的内容。结构化数据按记录处理，原始和输出
 字节数均受 `max_stream_bytes` 约束。无界正则、锚点、断言、零宽匹配、
-过宽的表达式和自定义脱敏器需要完整文本，超过 256 KiB 时拒绝落盘。
+过宽的表达式和未提供流式会话的自定义脱敏器需要完整文本，超过 256 KiB 时拒绝落盘。
+大文件可通过 StreamingRedactor 在分块之间保存脱敏状态。
 配置加密提供方时，超过 64 KiB 的生成器输出需要安装 `actionlens[secure-staging]`。
 临时文件使用一次性 AES-GCM 密钥，最终 Artifact 由配置的提供方加密。
 
